@@ -187,9 +187,24 @@ test("a real wheel outside the picker still closes it", async ({ page }) => {
   await select(page)
   const menu = page.getByRole("menu", { name: "Choose auxiliary chat" })
   await expect(menu).toBeVisible()
-  await page.evaluate(() => (document.body.style.height = "1000px"))
-  await page.mouse.move(700, 100)
+  // 真实路由的滚动都由内层容器承接：文档层已被锁成不可滚（见 src/styles/base.css），
+  // 撑高 body 不再产生任何 scroll 事件。这里用一个页内可滚容器产生真实滚动，
+  // `onScroll` 挂在 document 的捕获阶段，内层 scroll 同样会被它收到。
+  const scroller = await page.evaluate(() => {
+    const el = document.createElement("div")
+    el.id = "qa-scroller"
+    el.style.cssText =
+      "position:fixed;left:700px;top:260px;width:260px;height:200px;overflow-y:auto;overscroll-behavior:contain;background:#fff;border:1px solid #ccc"
+    el.innerHTML = '<div style="height:1000px">QA wheel target</div>'
+    document.body.appendChild(el)
+    const box = el.getBoundingClientRect()
+    return { x: box.x + box.width / 2, y: box.y + box.height / 2, scrollable: el.scrollHeight > el.clientHeight }
+  })
+  expect(scroller.scrollable).toBe(true)
+  await page.mouse.move(scroller.x, scroller.y)
   await page.mouse.wheel(0, 200)
+  // 先确认真实滚动确实发生（不是菜单自己消失），再断言菜单被滚动收起。
+  await expect.poll(() => page.evaluate(() => document.getElementById("qa-scroller")!.scrollTop)).toBeGreaterThan(0)
   await expect(menu).toHaveCount(0)
   expect((await state(page)).buckets).toEqual([[], [], []])
 })
