@@ -38,8 +38,28 @@
   --titlebar-lead: 76px;
 }
 
+/* 文档层滚动锁(预防性加固,与 repomeow 对齐)。窗口里所有滚动都由内层滚动容器
+   承接:弹窗、菜单、看板列、会话时间线自己声明 overflow/overscroll;
+   文档层一条都不该滚 ——
+   - 真实布局(desktop-shell 是 flex h-[100dvh] overflow-hidden)本来就撑不出
+     溢出:实测 dev server 与打包产物在 1000×400 / 1400×500 / 760×1000 / 1000×700
+     上 document.scrollingElement 可滚量恒 0x0,同构注入(CGEvent .pixel +
+     isContinuous=1 + field99 相位,真实 WKWebView)下 scrollTop 也恒 0;
+     所以这段锁在当前布局上不改变任何可观测行为,属预防性对齐,不是缺陷修复。
+   - 它真正挡的是「将来某个页面把文档撑出溢出」:此时注入的带 phase 连续滚动会
+     落到文档层,把整窗内容当刚体平移。
+   取舍(有意接受):万一某路由丢了高度约束、内容把文档撑高,故障形态会从「能滚到」
+   变成「静默裁掉、看不到也够不着」——这类溢出应在内层容器补高度/加滚动,
+   不要靠放开 html/body 的 overflow 解决。
+   RemoteEntry 的未登录页(main.min-h-[100dvh])随之下沉,自己变成滚动容器,
+   否则小窗口下会被裁掉。 */
 html,
-body,
+body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
 #app {
   height: 100%;
   margin: 0;
