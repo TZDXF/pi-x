@@ -7,8 +7,8 @@
  *    写入是乐观的：落盘失败只告警，界面上的缩放已经生效；
  * 3. 落地是 webview 原生 page zoom（后端 `set_webview_zoom` → WRY `set_zoom`，1.0 = 100%），
  *    因此对话框、侧栏、代码块与终端外壳一起等比变化。浏览器预览与远程端没有这个
- *    能力，`setWebviewZoom` 直接按无操作返回，界面保持 100%（不做 CSS 缩放降级：
- *    远程端与桌面端表现不一致会比「远端不能缩放」更难解释）。
+ *    能力：`setWebviewZoom` 在 `isDesktop` 为假时直接 resolve，界面保持 100%（不做 CSS
+ *    缩放降级：远程端与桌面端表现不一致会比「远端不能缩放」更难解释）。
  *
  * 为什么要「自己处理键位」而不是只注册到 `dispatchShortcut`：缩放在设置页、欢迎页
  * 与弹窗打开时都该有效，而中央派发器在非会话页与 dialog 打开时被主动抑制。
@@ -44,7 +44,12 @@ let appliedPercent: number | null = null
 /** 最近一笔 webview 命令：只为测试等它排空，生产路径不需要等待。 */
 let pendingApply: Promise<void> = Promise.resolve()
 
-/** 把百分比写到主窗口 webview；浏览器预览与远程端在 `setWebviewZoom` 内直接返回。 */
+/**
+ * 把百分比写到主窗口 webview；浏览器预览与远程端在 `setWebviewZoom` 内直接返回。
+ *
+ * `appliedPercent` 只是去重：命令**成功**后才保留，失败就置空 —— 下一笔同值变更（外部快照、
+ * 重新恢复偏好）会因此重试，而不是让「偏好里的百分比」与「界面缩放」长期不一致。
+ */
 function applyToWebview(percent: number) {
   if (appliedPercent === percent) return
   appliedPercent = percent
@@ -52,7 +57,7 @@ function applyToWebview(percent: number) {
     .then(() => import("@/api/client/config"))
     .then(({ setWebviewZoom }) => setWebviewZoom(percent / 100))
     .catch(error => {
-      // 下一笔变更再重试一次：命令失败不该让缩放从此卡在旧值上。
+      // `setWebviewZoom` 不吞错（只有非桌面端才 resolve），所以这里能真正看到 IPC 失败。
       appliedPercent = null
       console.warn("[pi] failed to apply interface zoom:", error)
     })

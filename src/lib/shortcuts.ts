@@ -85,6 +85,18 @@ function isShortcutActionId(value: string): value is ShortcutActionId {
   return Object.prototype.hasOwnProperty.call(SHORTCUT_ACTION_DEFS, value)
 }
 
+/**
+ * 读取端的旧绑定兼容。
+ *
+ * combo 以 `+` 分段，所以 `Shift+=` 过去可能被存成尾接 `++` 的 `ctrl+shift++`。现在
+ * `comboFromEvent` 把 `+` 归一成 `=`（那颗物理键不带 Shift 时就是 `=`），若不在读取时
+ * 折成同形值，这类旧存储 / 手改绑定会静默失效（设置页还会显示一个空 KeyHint）。
+ * 归一**只在内存里**做，不回写磁盘。
+ */
+function normalizeStoredCombo(combo: string): string {
+  return combo.endsWith("++") ? `${combo.slice(0, -1)}=` : combo
+}
+
 function loadOverrides(raw: string | null): Partial<Record<ShortcutActionId, string>> {
   try {
     if (!raw) return {}
@@ -93,8 +105,9 @@ function loadOverrides(raw: string | null): Partial<Record<ShortcutActionId, str
     const overrides: Partial<Record<ShortcutActionId, string>> = {}
     for (const [id, combo] of Object.entries(parsed as Record<string, unknown>)) {
       if (!isShortcutActionId(id) || typeof combo !== "string" || !combo) continue
-      if (isBlockedStopBinding(id, combo)) continue
-      overrides[id] = combo
+      const normalized = normalizeStoredCombo(combo)
+      if (isBlockedStopBinding(id, normalized)) continue
+      overrides[id] = normalized
     }
     return overrides
   } catch {
@@ -154,14 +167,39 @@ export function resolveShortcut(combo: string, excludeId?: ShortcutActionId): Sh
   return null
 }
 
+/**
+ * 冲突面归一。
+ *
+ * `Shift+=` 与 `=` 是同一颗物理键（Shift 按下时 `event.key` 是 `+`，`comboFromEvent`
+ * 把它记成 `=`），而界面缩放同时认 `ctrl+=` 与 `ctrl+shift+=`（见 `lib/uiZoomKeys.ts`
+ * 的 Shift 变体）。因此这两个 combo 在运行时是**同一个冲突面**：任一动作占用其中之一，
+ * 另一颗都永远打不出来，设置页不能把第二颗当「空闲」收下。
+ * 其它键（`shift+enter` 等）保持原样。
+ */
+function conflictKey(combo: string): string {
+  if (!combo) return ""
+  const parts = combo.split("+")
+  const key = parts.pop() ?? ""
+  if (key !== "=") return [...parts, key].join("+")
+  const modifiers = parts.filter(modifier => modifier !== "shift")
+  return [...modifiers, key].join("+")
+}
+
 /** Conflict lookup for the settings page; locked keys occupy their combo too. */
 export function findShortcutConflict(
   combo: string,
   excludeId?: ShortcutActionId,
 ): ShortcutActionId | LockedShortcutId | null {
-  const action = resolveShortcut(combo, excludeId)
-  if (action) return action
-  return LOCKED_SHORTCUTS.find(entry => entry.default === combo)?.id ?? null
+  if (!combo) return null
+  // 按冲突面比较（而不是 `resolveShortcut` 的精确匹配）：派发层依然只认精确 combo，
+  // 缩放的 Shift 变体由 `lib/uiZoom.ts` 自己处理。
+  const target = conflictKey(combo)
+  for (const id of SHORTCUT_ACTION_IDS) {
+    if (id === excludeId) continue
+    if (conflictKey(shortcutCombo(id)) === target) return id
+  }
+  const locked = LOCKED_SHORTCUTS.find(entry => conflictKey(entry.default) === target)
+  return locked?.id ?? null
 }
 
 const KEY_DISPLAY: Record<string, string> = {

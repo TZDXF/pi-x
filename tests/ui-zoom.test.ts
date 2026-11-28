@@ -152,6 +152,10 @@ const mocks = vi.hoisted(() => ({
   preferences: {} as Record<string, string>,
   writes: [] as { key: string; value: string }[],
   zoom: [] as number[],
+  /** 让前 N 次 `set_webview_zoom` 失败（模拟一次 IPC 故障）。 */
+  zoomFailures: 0,
+  /** 按事件名登记的监听器（`app-config-changed` 用来模拟外部快照）。 */
+  listeners: new Map<string, (event: { payload: any }) => void>(),
   /** 浏览器预览 / 远程端：`isDesktop` 为假时不应下发 webview 命令。 */
   desktop: true,
 }))
@@ -168,10 +172,17 @@ vi.mock("@/api/transport", () => ({
     }
     if (command === "set_webview_zoom") {
       mocks.zoom.push(args.scaleFactor as number)
+      if (mocks.zoomFailures > 0) {
+        mocks.zoomFailures -= 1
+        throw new Error("webview zoom failed")
+      }
     }
     return undefined
   },
-  listen: async () => () => {},
+  listen: async (name: string, handler: (event: { payload: any }) => void) => {
+    mocks.listeners.set(name, handler)
+    return () => {}
+  },
 }))
 
 afterEach(() => {
@@ -182,6 +193,8 @@ async function zoomHarness(stored: Record<string, string>, previous?: typeof imp
   mocks.preferences = { ...stored }
   mocks.writes = []
   mocks.zoom = []
+  mocks.zoomFailures = 0
+  mocks.listeners.clear()
   mocks.desktop = true
   // uiZoom 的偏好是模块级状态：每轮重新加载，避免沿用上一轮的已生效值。
   vi.resetModules()
@@ -252,10 +265,34 @@ test("dispatch consumes a default zoom key and ignores unrelated keys", async ()
   expect(zoom.dispatchUiZoomKeydown(editable as unknown as KeyboardEvent)).toBe(true)
 })
 
+test("a failed webview command is retried by the next sync of the same level", async () => {
+  // 一次 IPC 失败不能让「偏好里的百分比」与「界面缩放」长期不一致：`setWebviewZoom`
+  // 不吞错，`appliedPercent` 被置空，下一笔同值同步（外部快照 / 重新恢复）会重试。
+  const zoom = await zoomHarness({ uiZoom: "120" })
+  // 让首次下发失败（`zoomHarness` 会把计数器归零，所以要在它之后设置）。
+  mocks.zoomFailures = 1
+  await zoom.flushUiZoom()
+  expect(zoom.uiZoomPercent.value).toBe(120)
+  // 首次下发失败，界面没被设置（命令抛错）。
+  expect(mocks.zoom).toEqual([1.2])
+
+  // 外部快照再次给出同一个 120：应重新下发，而不是被 appliedPercent 的去重挡掉。
+  await vi.waitFor(() =>
+    expect(mocks.listeners.has("pi://app-config-changed"), "config listener must subscribe").toBe(true),
+  )
+  mocks.listeners.get("pi://app-config-changed")!({ payload: { preferences: { uiZoom: "120" } } })
+  await zoom.flushUiZoom()
+  // 第二次真的重下发了（不是被 appliedPercent 的去重挡掉）。
+  expect(mocks.zoom).toEqual([1.2, 1.2])
+  await zoom.flushUiZoom()
+}, 10000)
+
 test("browser preview / remote keeps the preference but never touches the webview", async () => {
   mocks.desktop = false
+  mocks.preferences = {}
   mocks.writes = []
   mocks.zoom = []
+  mocks.zoomFailures = 0
   vi.resetModules()
   const { initializeConfigPreferences } = await import("@/lib/configPreference")
   await initializeConfigPreferences()

@@ -106,13 +106,12 @@ export function toggleDevtools(): Promise<boolean> {
 }
 
 /** 设置主窗口 webview 的整体缩放（1 = 100%，TZD-168）。
- *  浏览器预览与远程端没有该能力（远程端后端会回 `desktopOnlyAction`），按无操作处理；
- *  缩放本身仍由前端偏好与按键驱动，写失败不影响当前会话。 */
+ *  浏览器预览与远程端没有该能力（远程端后端会回 `desktopOnlyAction`）：`isDesktop` 为假时
+ *  直接 resolve（无操作），失败**向上抛**，由 `lib/uiZoom.ts` 清掉「已生效值」并在下一次
+ *  同值变更时重试 —— 吞掉错误会让偏好里的百分比与界面缩放长期不一致。 */
 export function setWebviewZoom(scaleFactor: number): Promise<void> {
   if (!isDesktop) return Promise.resolve()
-  return invoke<void>("set_webview_zoom", { scaleFactor }).catch(error => {
-    console.warn("[pi] failed to set webview zoom:", error)
-  })
+  return invoke<void>("set_webview_zoom", { scaleFactor })
 }
 
 export const getConfig = () => invoke<AppConfig>("app_config_get")
