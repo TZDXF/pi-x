@@ -52,9 +52,21 @@ function lastDeclaration(css: string, selector: string, property: string): strin
 }
 
 test("pins the document layer to the viewport and disables overflow + rubber-band", () => {
-  expect(lastDeclaration(baseCss, "html", "height"), "html 最终生效的 height").toBe("100%")
-  expect(lastDeclaration(baseCss, "html", "overflow"), "html 最终生效的 overflow").toBe("hidden")
-  expect(lastDeclaration(baseCss, "html", "overscroll-behavior"), "html 最终生效的 overscroll-behavior").toBe("none")
+  // html 与 body 逐个别断言：这条锁两半都要挡住。之前只断言 html，追加
+  // `body { overflow: auto }` / `body { height: auto }` 时守卫仍然全绿（该红未红），
+  // 而 body 失守的后果恰好就是本次要挡的整窗位移。与 RepoMeow 侧同构。
+  for (const selector of ["html", "body"]) {
+    expect(lastDeclaration(baseCss, selector, "height"), `${selector} 最终生效的 height`).toBe("100%")
+    expect(lastDeclaration(baseCss, selector, "overflow"), `${selector} 最终生效的 overflow`).toBe("hidden")
+    expect(
+      lastDeclaration(baseCss, selector, "overscroll-behavior"),
+      `${selector} 最终生效的 overscroll-behavior`,
+    ).toBe("none")
+  }
+})
+
+test("sizes #app from the viewport instead of content", () => {
+  // 独立用例：与 RepoMeow 同构，失败时能直接归因到 #app（并回文档层用例会误归因）。
   expect(lastDeclaration(baseCss, "#app", "height"), "#app 最终生效的 height").toBe("100%")
 })
 
