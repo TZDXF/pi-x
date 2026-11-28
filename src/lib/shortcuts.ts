@@ -30,6 +30,13 @@ export const SHORTCUT_ACTION_DEFS = {
   "app.archives": { scope: "global", labelKey: "shortcuts.actions.archives", default: "ctrl+shift+h" },
   "app.prevSession": { scope: "global", labelKey: "shortcuts.actions.prevSession", default: "alt+arrowup" },
   "app.nextSession": { scope: "global", labelKey: "shortcuts.actions.nextSession", default: "alt+arrowdown" },
+  // 整体界面缩放（TZD-168）。这三项由 `lib/uiZoom.ts` 在窗口级处理器里先行派发
+  // （缩放要在设置页 / 欢迎页 / 弹窗打开时也生效，中央派发器在那几种情况下被抑制），
+  // 但仍登记在这里，设置页因此能看到、能改、能做冲突检测。
+  // 键位一律写 `=`：`+` 会破坏 combo 的 `+` 分段；物理键 `+` 由 uiZoomKeys 归一。
+  "app.zoomIn": { scope: "global", labelKey: "shortcuts.actions.zoomIn", default: "ctrl+=" },
+  "app.zoomOut": { scope: "global", labelKey: "shortcuts.actions.zoomOut", default: "ctrl+-" },
+  "app.zoomReset": { scope: "global", labelKey: "shortcuts.actions.zoomReset", default: "ctrl+0" },
   // Intentionally unbound by default: Esc must never stop a run (TZD-134). Calling
   // <StopButton> and the RPC entries stay the primary ways out; a user who wants a
   // key records one in settings, and that saved binding keeps working.
@@ -187,6 +194,9 @@ export function formatComboParts(combo: string): string[] {
 
 function normalizeEventKey(key: string): string {
   if (typeof key !== "string") return ""
+  // `+`（Shift+= / 小键盘加号）按 `=` 记：combo 以 `+` 分段，键位里写 `+` 会导致
+  // 分不出哪一段是键、`formatComboParts` 也会出现空片段。见 `lib/uiZoomKeys.ts`。
+  if (key === "+") return "="
   return key === " " ? "space" : key.toLowerCase()
 }
 

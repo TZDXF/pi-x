@@ -1,0 +1,295 @@
+import { afterEach, expect, test, vi } from "vitest"
+import { readFileSync } from "node:fs"
+import {
+  clampZoomPercent,
+  eventZoomCombos,
+  matchUiZoomAction,
+  modifierVariants,
+  nextZoomPercent,
+  parseZoomPercent,
+  serializeZoomPercent,
+  UI_ZOOM_DEFAULT_PERCENT,
+  UI_ZOOM_MAX_PERCENT,
+  UI_ZOOM_MIN_PERCENT,
+  UI_ZOOM_STEP_PERCENT,
+} from "@/lib/uiZoomKeys"
+
+const defaults = { zoomIn: "ctrl+=", zoomOut: "ctrl+-", zoomReset: "ctrl+0" }
+
+function keyEvent(key: string, mods: Record<string, boolean> = {}) {
+  return {
+    key,
+    ctrlKey: !!mods.ctrl,
+    altKey: !!mods.alt,
+    shiftKey: !!mods.shift,
+    metaKey: !!mods.meta,
+    isComposing: !!mods.composing,
+  }
+}
+
+// ---- 键位匹配（TZD-168 验收判据 1/5） ----
+
+test("zoom keys match Ctrl variants, Shift-+ and numpad keys", () => {
+  // 成员要求的 Ctrl+-：主键区减号。
+  expect(matchUiZoomAction(eventZoomCombos(keyEvent("-", { ctrl: true })), defaults)).toBe("out")
+  // Ctrl+= 与 Ctrl+Shift+=（event.key 是 "+"，且 Sheft 也算在 combo 里）。
+  expect(matchUiZoomAction(eventZoomCombos(keyEvent("=", { ctrl: true })), defaults)).toBe("in")
+  expect(matchUiZoomAction(eventZoomCombos(keyEvent("+", { ctrl: true, shift: true })), defaults)).toBe("in")
+  // 小键盘：加号/减号/等号都是单字符 key，走同一条归一规则。
+  expect(matchUiZoomAction(eventZoomCombos(keyEvent("+", { ctrl: true })), defaults)).toBe("in")
+  expect(matchUiZoomAction(eventZoomCombos(keyEvent("=", { ctrl: true, shift: true })), defaults)).toBe("in")
+  // Ctrl+0 重置。
+  expect(matchUiZoomAction(eventZoomCombos(keyEvent("0", { ctrl: true })), defaults)).toBe("reset")
+})
+
+test("Cmd (meta) is an interchangeable variant of Ctrl, in both directions", () => {
+  expect(modifierVariants("ctrl+-")).toEqual(["ctrl+-", "meta+-"])
+  expect(modifierVariants("meta+=")).toEqual(["meta+=", "ctrl+="])
+  // 变体沿用 comboFromEvent 的规范顺序（ctrl, alt, shift, meta）。
+  expect(modifierVariants("ctrl+shift+=")).toEqual(["ctrl+shift+=", "shift+meta+="])
+  // 无修饰键的绑定不会被换成同一个组合。
+  expect(modifierVariants("-")).toEqual(["-"])
+  expect(modifierVariants("")).toEqual([])
+
+  for (const combo of ["-", "=", "0"]) {
+    expect(matchUiZoomAction(eventZoomCombos(keyEvent(combo, { meta: true })), defaults)).not.toBeNull()
+  }
+  // Ctrl 与 Cmd 同时按下时不产生命中（避免双修饰键被静默当成缩放）。
+  expect(matchUiZoomAction(eventZoomCombos(keyEvent("-", { ctrl: true, meta: true })), defaults)).toBeNull()
+})
+
+test("bare keys, IME input, other keys and missing modifiers never zoom", () => {
+  expect(eventZoomCombos(keyEvent("-", {}))).toEqual([])
+  expect(eventZoomCombos(keyEvent("+", { shift: true }))).toEqual(["shift+=", "="])
+  expect(matchUiZoomAction(eventZoomCombos(keyEvent("+", { shift: true })), defaults)).toBeNull()
+  expect(eventZoomCombos(keyEvent("-", { ctrl: true, composing: true }))).toEqual([])
+  expect(eventZoomCombos(keyEvent("", { ctrl: true }))).toEqual([])
+  expect(matchUiZoomAction(eventZoomCombos(keyEvent("k", { ctrl: true })), defaults)).toBeNull()
+  expect(matchUiZoomAction([], defaults)).toBeNull()
+  expect(matchUiZoomAction(["ctrl++"], defaults)).toBeNull()
+})
+
+test("Alt/Option combinations stay distinct and unbound actions are ignored", () => {
+  expect(matchUiZoomAction(eventZoomCombos(keyEvent("-", { ctrl: true, alt: true })), defaults)).toBeNull()
+  // 未绑定（空 combo）的动作不匹配任何键。
+  expect(matchUiZoomAction(eventZoomCombos(keyEvent("-", { ctrl: true })), { ...defaults, zoomOut: "" })).toBeNull()
+})
+
+test("a rebound zoom action follows the stored combo", () => {
+  const custom = { zoomIn: "ctrl+shift+=", zoomOut: "ctrl+alt+-", zoomReset: "meta+0" }
+  expect(matchUiZoomAction(eventZoomCombos(keyEvent("+", { ctrl: true, shift: true })), custom)).toBe("in")
+  expect(matchUiZoomAction(eventZoomCombos(keyEvent("=", { ctrl: true })), custom)).toBeNull()
+  expect(matchUiZoomAction(eventZoomCombos(keyEvent("-", { ctrl: true, alt: true })), custom)).toBe("out")
+  // 存储的 meta 绑定同样接受 Ctrl 变体（macOS 上两套都认）。
+  expect(matchUiZoomAction(eventZoomCombos(keyEvent("0", { ctrl: true })), custom)).toBe("reset")
+})
+
+// ---- 步进与边界（验收判据 2） ----
+
+test("zoom steps are monotonic and clamp silently at 50%/200%", () => {
+  let percent = UI_ZOOM_DEFAULT_PERCENT
+  for (let i = 0; i < 20; i++) {
+    const next = nextZoomPercent(percent, "in")
+    if (next === percent) break
+    expect(next).toBe(percent + UI_ZOOM_STEP_PERCENT)
+    percent = next
+  }
+  expect(percent).toBe(UI_ZOOM_MAX_PERCENT)
+  // 到边界后继续按同一个键：值不变（静默停住，不报错）。
+  expect(nextZoomPercent(UI_ZOOM_MAX_PERCENT, "in")).toBe(UI_ZOOM_MAX_PERCENT)
+
+  percent = UI_ZOOM_DEFAULT_PERCENT
+  for (let i = 0; i < 20; i++) {
+    const next = nextZoomPercent(percent, "out")
+    if (next === percent) break
+    expect(next).toBe(percent - UI_ZOOM_STEP_PERCENT)
+    percent = next
+  }
+  expect(percent).toBe(UI_ZOOM_MIN_PERCENT)
+  expect(nextZoomPercent(UI_ZOOM_MIN_PERCENT, "out")).toBe(UI_ZOOM_MIN_PERCENT)
+})
+
+test("reset returns to exactly 100% and stepping back and forth is symmetric", () => {
+  expect(nextZoomPercent(170, "reset")).toBe(100)
+  expect(nextZoomPercent(50, "reset")).toBe(100)
+  expect(nextZoomPercent(100, "reset")).toBe(100)
+  // 上一步与下一步互逆，100% 一定落在步进网格上。
+  expect(nextZoomPercent(nextZoomPercent(100, "in"), "out")).toBe(100)
+  // 越界的当前值先夹紧再步进。
+  expect(nextZoomPercent(999, "out")).toBe(UI_ZOOM_MAX_PERCENT - UI_ZOOM_STEP_PERCENT)
+  expect(nextZoomPercent(-5, "in")).toBe(UI_ZOOM_MIN_PERCENT + UI_ZOOM_STEP_PERCENT)
+  expect(nextZoomPercent(Number.NaN, "in")).toBe(UI_ZOOM_DEFAULT_PERCENT + UI_ZOOM_STEP_PERCENT)
+})
+
+test("clamp and serialization keep the stored value inside the allowed range", () => {
+  expect(clampZoomPercent(50)).toBe(50)
+  expect(clampZoomPercent(49)).toBe(50)
+  expect(clampZoomPercent(201)).toBe(200)
+  expect(clampZoomPercent(100.4)).toBe(100)
+  expect(clampZoomPercent(Number.POSITIVE_INFINITY)).toBe(100)
+  expect(serializeZoomPercent(110)).toBe("110")
+  expect(serializeZoomPercent(500)).toBe("200")
+})
+
+// ---- 偏好值解析 / 回落（验收判据 4） ----
+
+test("uiZoom parsing falls back to 100% for missing, invalid and out-of-range values", () => {
+  expect(parseZoomPercent("150")).toBe(150)
+  expect(parseZoomPercent(undefined)).toBe(100)
+  expect(parseZoomPercent(null)).toBe(100)
+  expect(parseZoomPercent("")).toBe(100)
+  expect(parseZoomPercent("abc")).toBe(100)
+  // 二义写法不猜：越界、比例式、非整数浮点一律回落到 100%。
+  expect(parseZoomPercent("10")).toBe(100)
+  expect(parseZoomPercent("300")).toBe(100)
+  expect(parseZoomPercent("1.5")).toBe(100)
+  expect(parseZoomPercent("100.6")).toBe(101)
+})
+
+// ---- 偏好 + 落地：模块接线（验收判据 4/6） ----
+
+const mocks = vi.hoisted(() => ({
+  preferences: {} as Record<string, string>,
+  writes: [] as { key: string; value: string }[],
+  zoom: [] as number[],
+  /** 浏览器预览 / 远程端：`isDesktop` 为假时不应下发 webview 命令。 */
+  desktop: true,
+}))
+
+vi.mock("@/api/transport", () => ({
+  get isDesktop() {
+    return mocks.desktop
+  },
+  invoke: async (command: string, args: Record<string, unknown>) => {
+    if (command === "app_config_get") return { preferences: { ...mocks.preferences }, preferencesRevision: 1 }
+    if (command === "app_preference_set") {
+      mocks.writes.push({ key: args.key as string, value: args.value as string })
+      mocks.preferences[args.key as string] = args.value as string
+    }
+    if (command === "set_webview_zoom") {
+      mocks.zoom.push(args.scaleFactor as number)
+    }
+    return undefined
+  },
+  listen: async () => () => {},
+}))
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+async function zoomHarness(stored: Record<string, string>, previous?: typeof import("@/lib/uiZoom")) {
+  mocks.preferences = { ...stored }
+  mocks.writes = []
+  mocks.zoom = []
+  mocks.desktop = true
+  // uiZoom 的偏好是模块级状态：每轮重新加载，避免沿用上一轮的已生效值。
+  vi.resetModules()
+  const { initializeConfigPreferences } = await import("@/lib/configPreference")
+  await initializeConfigPreferences()
+  const zoom = await import("@/lib/uiZoom")
+  await previous?.flushUiZoom()
+  return zoom
+}
+
+test("restoring uiZoom applies the saved level to the webview", async () => {
+  const zoom = await zoomHarness({ uiZoom: "130" })
+  await zoom.flushUiZoom()
+  expect(zoom.uiZoomPercent.value).toBe(130)
+  expect(mocks.zoom).toEqual([1.3])
+})
+
+test("zoom actions step, stop at the bounds and persist as integers", async () => {
+  const zoom = await zoomHarness({})
+
+  await zoom.applyUiZoomAction("in")
+  await zoom.flushUiZoom()
+  expect(zoom.uiZoomPercent.value).toBe(110)
+  expect(mocks.writes.at(-1)).toEqual({ key: "uiZoom", value: "110" })
+  expect(mocks.zoom).toEqual([1, 1.1])
+
+  await zoom.applyUiZoomAction("out")
+  await zoom.flushUiZoom()
+  expect(zoom.uiZoomPercent.value).toBe(100)
+  expect(mocks.zoom).toEqual([1, 1.1, 1])
+
+  // 已到 100% 时重置不重写偏好。
+  mocks.writes = []
+  await zoom.applyUiZoomAction("reset")
+  expect(mocks.writes).toEqual([])
+
+  // 一直按到上界：值停在 200，最后一次写入就是 200。
+  mocks.writes = []
+  for (let i = 0; i < 20; i++) await zoom.applyUiZoomAction("in")
+  await zoom.flushUiZoom()
+  expect(zoom.uiZoomPercent.value).toBe(200)
+  expect(mocks.writes.at(-1)).toEqual({ key: "uiZoom", value: "200" })
+  expect(mocks.writes.length).toBeLessThan(20)
+})
+
+test("an invalid stored uiZoom falls back to 100% and is not applied", async () => {
+  const zoom = await zoomHarness({ uiZoom: "999" })
+  await zoom.flushUiZoom()
+  expect(zoom.uiZoomPercent.value).toBe(100)
+  expect(mocks.zoom).toEqual([1])
+})
+
+test("dispatch consumes a default zoom key and ignores unrelated keys", async () => {
+  const zoom = await zoomHarness({})
+  const preventDefault = vi.fn()
+  const event = { ...keyEvent("-", { ctrl: true }), preventDefault }
+  expect(zoom.dispatchUiZoomKeydown(event as unknown as KeyboardEvent)).toBe(true)
+  expect(preventDefault).toHaveBeenCalledOnce()
+  await zoom.flushUiZoom()
+  expect(zoom.uiZoomPercent.value).toBe(90)
+
+  const unrelated = { ...keyEvent("k", { ctrl: true }), preventDefault: vi.fn() }
+  expect(zoom.dispatchUiZoomKeydown(unrelated as unknown as KeyboardEvent)).toBe(false)
+  expect(unrelated.preventDefault).not.toHaveBeenCalled()
+
+  // 输入框里也照样缩放：缩放是窗口级能力，不经过可编辑目标判断。
+  const editable = { ...keyEvent("=", { ctrl: true }), preventDefault: vi.fn(), target: { closest: () => ({}) } }
+  expect(zoom.dispatchUiZoomKeydown(editable as unknown as KeyboardEvent)).toBe(true)
+})
+
+test("browser preview / remote keeps the preference but never touches the webview", async () => {
+  mocks.desktop = false
+  mocks.writes = []
+  mocks.zoom = []
+  vi.resetModules()
+  const { initializeConfigPreferences } = await import("@/lib/configPreference")
+  await initializeConfigPreferences()
+  const zoom = await import("@/lib/uiZoom")
+  expect(zoom.uiZoomPercent.value).toBe(100)
+  await zoom.applyUiZoomAction("in")
+  await zoom.flushUiZoom()
+  expect(zoom.uiZoomPercent.value).toBe(110)
+  expect(mocks.zoom).toEqual([])
+  expect(mocks.writes.at(-1)).toEqual({ key: "uiZoom", value: "110" })
+})
+
+test("the three zoom actions are registered defaults without conflicts", async () => {
+  const { SHORTCUT_ACTION_DEFS, findShortcutConflict, shortcutCombo } = await import("@/lib/shortcuts")
+  for (const id of ["app.zoomIn", "app.zoomOut", "app.zoomReset"] as const) {
+    expect(SHORTCUT_ACTION_DEFS[id].scope).toBe("global")
+    // 设置页要能显示中文/英文名称，标签 key 必须落在 shortcuts.actions 下。
+    expect(SHORTCUT_ACTION_DEFS[id].labelKey).toMatch(/^shortcuts\.actions\./)
+    expect(findShortcutConflict(shortcutCombo(id), id)).toBeNull()
+    // 键位里不能出现 `+`：combo 以 `+` 分段，写 `+` 会破坏解析与显示。
+    expect(shortcutCombo(id)).not.toMatch(/\+\+/)
+  }
+  expect(shortcutCombo("app.zoomIn")).toBe("ctrl+=")
+  expect(shortcutCombo("app.zoomOut")).toBe("ctrl+-")
+  expect(shortcutCombo("app.zoomReset")).toBe("ctrl+0")
+})
+
+test("the zoom keys are wired ahead of the phase/dialog gates in the global handler", () => {
+  const handler = readFileSync(new URL("../src/composables/useAppShortcuts.ts", import.meta.url), "utf8")
+  const zoomDispatch = handler.indexOf("dispatchUiZoomKeydown(event)")
+  expect(zoomDispatch).toBeGreaterThan(0)
+  // 缩放要在 `phase !== "chat"` 与 `ui.activeDialog` 这两道 return 之前处理。
+  expect(zoomDispatch).toBeLessThan(handler.indexOf('phase.value !== "chat"'))
+  expect(zoomDispatch).toBeLessThan(handler.indexOf("ui.activeDialog"))
+  // 既有的 dialog 抑制保持原样。
+  expect(handler).toContain("if (ui.activeDialog) return")
+})

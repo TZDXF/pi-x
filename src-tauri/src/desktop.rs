@@ -95,6 +95,30 @@ pub fn devtools_toggle(app: AppHandle) -> Result<bool, String> {
     }
 }
 
+/// 整体界面缩放（TZD-168）：把主窗口 webview 的 page zoom 设到 `scale_factor`（1 = 100%）。
+///
+/// 走 WRY 的 `set_zoom`，与前端按键在 `lib/uiZoom.ts` 中算好的百分比一一对应；
+/// 前端已经按 50–200% 夹紧，这里再守一道边界，避免异常入参把界面缩成不可用尺寸。
+/// 远程端没有该命令（`dispatch` 回落到 `desktopOnlyAction`），前端按无操作处理。
+#[tauri::command]
+pub fn set_webview_zoom(app: AppHandle, scale_factor: f64) -> Result<(), String> {
+    // NaN / 无穷会直接报错（不同平台的 webview 行为不一致）；越界则夹紧。
+    let scale_factor = if scale_factor.is_finite() {
+        scale_factor.clamp(0.5, 2.0)
+    } else {
+        return Err(crate::errors::pix_error(
+            "webviewZoomInvalid",
+            "无效的界面缩放比例",
+        ));
+    };
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+    window.set_zoom(scale_factor).map_err(|e| {
+        crate::errors::pix_error_detail("webviewZoomFailed", "无法设置界面缩放: {detail}", e)
+    })
+}
+
 #[tauri::command]
 pub fn set_tray_labels(
     app: AppHandle,

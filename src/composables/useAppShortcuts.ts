@@ -2,6 +2,8 @@ import type { Ref } from "vue"
 import type { Route } from "@/lib/router"
 import type { WorkspacePhase } from "@/lib/workspaceRuntime"
 
+import { dispatchUiZoomKeydown } from "@/lib/uiZoom"
+
 type WorkspaceStore = ReturnType<typeof import("@/stores/workspace").useWorkspaceStore>
 type UiStore = ReturnType<typeof import("@/stores/conversations").useUiStore>
 type PiClient = typeof import("@/api/piClient")
@@ -66,6 +68,9 @@ export function useAppShortcuts(context: UseAppShortcutsContext) {
 
   function onGlobalKeydown(event: KeyboardEvent) {
     if (typeof event.key !== "string" || !event.key) return
+    // 界面缩放（TZD-168）：窗口级能力，必须在会话阶段与 dialog 抑制判断之前处理，
+    // 否则设置页、欢迎页与弹窗打开时都无法缩放。命中时事件已被消费。
+    if (dispatchUiZoomKeydown(event)) return
     // devtools 快捷键不受会话阶段限制；默认 release 产物不含 devtools，
     // 打包版本需以 --features devtools 编译（见 developerMode.ts）。
     if (developerModeEnabled.value && isDevtoolsShortcut(event)) {

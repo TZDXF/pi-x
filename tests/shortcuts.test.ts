@@ -96,6 +96,10 @@ test("defaults resolve and overrides persist through the preference adapter", ()
 test("comboFromEvent normalizes modifiers, keys, IME and modifiers-only presses", () => {
   const { api } = harness(null)
   expect(api.comboFromEvent(keyEvent("E", { ctrl: true, shift: true }))).toBe("ctrl+shift+e")
+  // `+` 与 `=` 是同一颗物理键：combo 以 `+` 分段，两者都归一成 `=`（TZD-168）。
+  expect(api.comboFromEvent(keyEvent("+", { ctrl: true, shift: true }))).toBe("ctrl+shift+=")
+  expect(api.comboFromEvent(keyEvent("=", { ctrl: true }))).toBe("ctrl+=")
+  expect(api.comboFromEvent(keyEvent("-", { ctrl: true }))).toBe("ctrl+-")
   expect(api.comboFromEvent(keyEvent("ArrowUp", { alt: true }))).toBe("alt+arrowup")
   expect(api.comboFromEvent(keyEvent(" "))).toBe("space")
   expect(api.comboFromEvent(keyEvent("Escape"))).toBe("escape")

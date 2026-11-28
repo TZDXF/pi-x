@@ -86,6 +86,10 @@ pub fn run() {
             let handle = app.handle().clone();
             tauri::WebviewWindowBuilder::from_config(app, &config)?
                 .data_directory(data_dir::root().join("webview"))
+                // 界面缩放全部由前端快捷键驱动（TZD-168）：关掉 WRY 自带的缩放热键，
+                // 避免它和前端处理器叠乘。Windows WebView2 的 IsZoomControlEnabled 与
+                // 捏合缩放也由这个开关控制（见 wry 的 set_webview_settings）。
+                .zoom_hotkeys_enabled(false)
                 // window.open() and target=_blank links open in the system
                 // browser instead of being blocked by the webview.
                 .on_new_window(move |url, _features| {
@@ -230,6 +234,7 @@ pub fn run() {
             preview_proxy::preview_proxy_info,
             desktop::set_tray_labels,
             desktop::devtools_toggle,
+            desktop::set_webview_zoom,
             platform::window_platform,
         ])
         .build(tauri::generate_context!())
