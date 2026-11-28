@@ -287,6 +287,65 @@ test("a failed webview command is retried by the next sync of the same level", a
   await zoom.flushUiZoom()
 }, 10000)
 
+test("a user binding on `ctrl+shift+=` beats the zoom Shift variant (real dispatch order)", async () => {
+  // 真实顺序：先 `dispatchUiZoomKeydown`，再 `dispatchShortcut`（与 useAppShortcuts 一致）。
+  // 存储里的旧 `ctrl+shift++` 归一成 `ctrl+shift+=`，而 `app.zoomIn` 默认是 `ctrl+=`；
+  // 缩放不能把用户这颗键静默吃掉（TZD-168 复验 P1 残留）。
+  const store: Record<string, string> = {
+    uiZoom: "100",
+    shortcuts: JSON.stringify({ "app.archives": "ctrl+shift++" }),
+  }
+  const zoom = await zoomHarness(store)
+  const { dispatchShortcut, registerShortcutHandler } = await import("@/lib/shortcuts")
+  let archiveHits = 0
+  registerShortcutHandler("app.archives", () => archiveHits++)
+
+  const pressed = { ...keyEvent("+", { ctrl: true, shift: true }), preventDefault: vi.fn() }
+  const zoomConsumed = zoom.dispatchUiZoomKeydown(pressed as unknown as KeyboardEvent)
+  if (!zoomConsumed) dispatchShortcut(pressed as unknown as KeyboardEvent)
+  await zoom.flushUiZoom()
+
+  // 缩放既没消费也没自己 preventDefault（是中央派发器接手后才 preventDefault 的）。
+  expect(zoomConsumed).toBe(false)
+  expect(archiveHits).toBe(1)
+  expect(zoom.uiZoomPercent.value).toBe(100)
+  expect(mocks.zoom).toEqual([1])
+})
+
+test("zoom still fires when nothing else owns the `=` family", async () => {
+  // 反证的另一半：没人占这颗键时，`Ctrl+Shift+=` 必须仍然放大。
+  const zoom = await zoomHarness({ uiZoom: "100" })
+  const preventDefault = vi.fn()
+  const pressed = { ...keyEvent("+", { ctrl: true, shift: true }), preventDefault } as unknown as KeyboardEvent
+  expect(zoom.dispatchUiZoomKeydown(pressed)).toBe(true)
+  expect(preventDefault).toHaveBeenCalledOnce()
+  await zoom.flushUiZoom()
+  expect(zoom.uiZoomPercent.value).toBe(110)
+
+  // `ctrl+=` 也没被占时，`Ctrl+=` 同样放大。
+  const plainEvent = { ...keyEvent("=", { ctrl: true }), preventDefault: vi.fn() } as unknown as KeyboardEvent
+  expect(zoom.dispatchUiZoomKeydown(plainEvent)).toBe(true)
+})
+
+test("the same key reaches the action once zoomIn is rebound away from `ctrl+=`", async () => {
+  // 对照组：把 `app.zoomIn` 改到 `alt+shift+z` 后，`Ctrl+Shift++` 必须命中归档。两条用例
+  // 合起来坐实「是缩放的默认 Shift 变体抢键」，而不是归一出错。
+  const store: Record<string, string> = {
+    uiZoom: "100",
+    shortcuts: JSON.stringify({ "app.archives": "ctrl+shift++", "app.zoomIn": "alt+shift+z" }),
+  }
+  const zoom = await zoomHarness(store)
+  const { dispatchShortcut, registerShortcutHandler } = await import("@/lib/shortcuts")
+  let archiveHits = 0
+  registerShortcutHandler("app.archives", () => archiveHits++)
+
+  const pressed = { ...keyEvent("+", { ctrl: true, shift: true }), preventDefault: vi.fn() } as unknown as KeyboardEvent
+  expect(zoom.dispatchUiZoomKeydown(pressed)).toBe(false)
+  expect(dispatchShortcut(pressed)).toBe(true)
+  expect(archiveHits).toBe(1)
+  expect(zoom.uiZoomPercent.value).toBe(100)
+})
+
 test("browser preview / remote keeps the preference but never touches the webview", async () => {
   mocks.desktop = false
   mocks.preferences = {}

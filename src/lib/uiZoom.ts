@@ -15,7 +15,7 @@
  * 动作仍登记在 `SHORTCUT_ACTION_DEFS`，所以设置页能看见、能改、能做冲突检测。
  */
 import { createConfigPreference } from "@/lib/configPreference"
-import { shortcutCombo } from "@/lib/shortcuts"
+import { isShortcutModified, isZoomActionId, resolveShortcut, shortcutCombo } from "@/lib/shortcuts"
 import {
   clampZoomPercent,
   eventZoomCombos,
@@ -97,12 +97,28 @@ export async function applyUiZoomAction(action: UiZoomAction, current = uiZoomPe
 /**
  * 窗口级缩放键处理器：命中返回 true（事件已被消费）。
  * 调用方应在会话阶段 / dialog 抑制判断**之前**调用。
+ *
+ * **用户显式绑定优先**：`eventZoomCombos` 对物理 `+` 会同时产出 `ctrl+shift+=` 与
+ * `ctrl+=`，而 `app.zoomIn` 默认就是 `ctrl+=`。若这颗**精确** combo 被某个非缩放动作占着
+ * 且该动作来自用户覆盖（`isShortcutModified`），就把键让给中央派发器 —— 新增的默认缩放
+ * 绑定不能静默抢走用户已有的键位。
+ * 用户没占时缩放照旧生效：未占 `ctrl+shift+=` 与 `ctrl+=` 时，两套变体都仍然放大。
+ *
+ * 代价：dialog 打开 / 非会话页时，被让出的那颗键既不缩放也不触发动作（那两种上下文里
+ * 中央派发器本来就被抑制）。
+ *
+ * 缩放的 Shift 变体不改变 `comboFromEvent`，也不改变派发位置。
  */
 export function dispatchUiZoomKeydown(event: KeyboardEvent): boolean {
   const combos = eventZoomCombos(event)
   if (!combos.length) return false
   const action = matchUiZoomAction(combos, zoomBindings())
   if (!action) return false
+  // 精确命中优先于 Shift 变体：被用户改过的非缩放绑定占住这颗键时，让给中央派发器。
+  for (const combo of combos) {
+    const owner = resolveShortcut(combo)
+    if (owner && !isZoomActionId(owner) && isShortcutModified(owner)) return false
+  }
   event.preventDefault()
   void applyUiZoomAction(action)
   return true

@@ -252,6 +252,37 @@ test("legacy `++` bindings are normalized on read without rewriting storage", ()
   expect(hits).toBe(1)
 })
 
+test("zoom-only conflict surface: non-zoom actions may share the `=` family", () => {
+  // 折叠只对缩放三项生效。缩放让出该家族后，两个非缩放动作分别占 `ctrl+=` 与
+  // `ctrl+shift+=` 在运行时能共存，设置页不能再拒掉第二个（TZD-168 复验 P3）。
+  const { api } = harness(
+    JSON.stringify({ "app.zoomIn": "alt+shift+z", "app.searchTasks": "ctrl+=", "app.newSession": "ctrl+shift+=" }),
+  )
+  expect(api.findShortcutConflict("ctrl+=")).toBe("app.searchTasks")
+  expect(api.findShortcutConflict("ctrl+shift+=", "app.newSession")).toBeNull()
+  // 缩放仍在别处，不参与这一颗键的判定。
+  expect(api.findShortcutConflict("alt+shift+z")).toBe("app.zoomIn")
+  // 其它键家族没有被一并折叠。
+  expect(api.findShortcutConflict("ctrl+e")).toBe(null)
+  expect(api.findShortcutConflict("ctrl+shift+e")).toBe("sidebar.files")
+})
+
+test("a malformed override that normalizes to the default is not 'modified'", () => {
+  // 存 `ctrl++` 归一后恰等于默认 `ctrl+=`：不该多显示一个「重置」按钮。
+  const { api } = harness(JSON.stringify({ "app.zoomIn": "ctrl++" }))
+  expect(api.shortcutCombo("app.zoomIn")).toBe("ctrl+=")
+  expect(api.isShortcutModified("app.zoomIn")).toBe(false)
+
+  // 会话内写进来的畸形值同样归一：`setShortcutOverride` 不能把 `ctrl++` 当新绑定的
+  // 原样存下（那会让设置页显示 ``Ctrl`` + 两个空片段）。
+  const live = harness(null)
+  live.api.setShortcutOverride("app.zoomIn", "ctrl++")
+  expect(live.api.shortcutCombo("app.zoomIn")).toBe("ctrl+=")
+  expect(live.api.isShortcutModified("app.zoomIn")).toBe(false)
+  expect([...live.api.formatComboParts(live.api.shortcutCombo("app.zoomIn"))]).toEqual(["Ctrl", "="])
+  expect(live.storage()).toBe("{}")
+})
+
 test("`shift+=` and `=` share one conflict surface for the zoom keys", () => {
   // 同一颗物理键：`app.zoomIn` 默认 `ctrl+=`，而缩放自己还认 `ctrl+shift+=` 变体，
   // 所以设置页必须把这两者判成冲突，不能收下一个永远打不出来的绑定（TZD-168 复验 P3）。
