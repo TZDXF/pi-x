@@ -11,31 +11,60 @@ import { test, expect } from "vitest"
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8")
 /** 去掉注释再解析:注释里也有逗号与括号,否则选择器切分会把注文当成选择器 */
 const baseCss = read("src/styles/base.css").replace(/\/\*[\s\S]*?\*\//g, "")
-
-test("pins the document layer to the viewport and disables overflow + rubber-band", () => {
-  const blocks = [...baseCss.matchAll(/(?<selector>[^{}]+)\{(?<body>[^{}]*)\}/g)]
+/** 取某选择器（逗号分隔中精确含它）的所有声明块 */
+function declarationsOf(css: string, selector: string): string[] {
+  return [...css.matchAll(/(?<selector>[^{}]+)\{(?<body>[^{}]*)\}/g)]
     .filter(({ groups }) =>
       groups!
         .selector!.split(",")
         .map(part => part.trim())
-        .includes("html"),
+        .includes(selector),
     )
     .map(({ groups }) => groups!.body!)
+}
+
+/**
+ * 声明块里是否存在「属性名与值都精确匹配」的单条声明。
+ *
+ * 不用未锚定的 `/height:\s*100%/`：它会被 `min-height: 100%` 命中，守卫就成了
+ * 永远绿——`#app` 写 min-height 时会跟着内容长高，再被文档层的 overflow:hidden
+ * 静默裁掉（看不到也够不着），而这正是守卫声称要拦的退化。
+ * 做法：按 `;` 切声明、trim 后逐条比对属性名，min-/max- 前缀自然被排除。
+ */
+function hasDeclaration(block: string, property: string, value: string): boolean {
+  const wanted = value.replace(/\s+/gu, "")
+  return block
+    .split(";")
+    .map(declaration => declaration.trim())
+    .some(declaration => {
+      const colon = declaration.indexOf(":")
+      if (colon <= 0) {
+        return false
+      }
+      if (declaration.slice(0, colon).trim() !== property) {
+        return false
+      }
+      return (
+        declaration
+          .slice(colon + 1)
+          .replace(/\s+/gu, "")
+          .replace(/!important$/u, "") === wanted
+      )
+    })
+}
+
+test("pins the document layer to the viewport and disables overflow + rubber-band", () => {
+  const blocks = declarationsOf(baseCss, "html")
   const locked = blocks.some(
     body =>
-      /height:\s*100%/u.test(body) && /overflow:\s*hidden/u.test(body) && /overscroll-behavior:\s*none/u.test(body),
+      hasDeclaration(body, "height", "100%") &&
+      hasDeclaration(body, "overflow", "hidden") &&
+      hasDeclaration(body, "overscroll-behavior", "none"),
   )
   expect(locked, "html 必须同时有 height:100% / overflow:hidden / overscroll-behavior:none").toBe(true)
 
-  const appBlocks = [...baseCss.matchAll(/(?<selector>[^{}]+)\{(?<body>[^{}]*)\}/g)]
-    .filter(({ groups }) =>
-      groups!
-        .selector!.split(",")
-        .map(part => part.trim())
-        .includes("#app"),
-    )
-    .map(({ groups }) => groups!.body!)
-  expect(appBlocks.some(body => /height:\s*100%/u.test(body))).toBe(true)
+  const appBlocks = declarationsOf(baseCss, "#app")
+  expect(appBlocks.some(body => hasDeclaration(body, "height", "100%"))).toBe(true)
 })
 
 test("windows that used to scroll the document get their own scroll container", () => {
