@@ -332,7 +332,11 @@ onBeforeUnmount(() => {
   padding: 32px;
   color: #e4e4e7;
   background: #111318;
-  min-height: 100vh;
+  /* 文档层不再可滚(见 src/styles/base.css 的文档层滚动锁),
+     诊断页自己当滚动容器;height 而非 max-height,内容矮于视口时也保持全高底色。 */
+  height: 100dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   font-family: system-ui, sans-serif;
 }
 .eyebrow {

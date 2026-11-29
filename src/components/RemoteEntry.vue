@@ -55,8 +55,11 @@ async function login() {
 
 <template>
   <App v-if="authenticated" />
-  <main v-else class="flex min-h-[100dvh] items-center justify-center bg-background p-5 text-foreground">
-    <div class="w-full max-w-sm space-y-5 rounded-xl border border-border bg-card p-6 shadow-sm">
+  <main
+    v-else
+    class="flex h-[100dvh] items-center justify-center overflow-y-auto overscroll-contain bg-background p-5 text-foreground"
+  >
+    <div class="m-auto w-full max-w-sm space-y-5 rounded-xl border border-border bg-card p-6 shadow-sm">
       <div class="space-y-1">
         <h1 class="text-lg font-semibold">{{ t("settings.remoteLoginTitle") }}</h1>
         <p class="text-sm text-muted-foreground">{{ t("settings.remoteLoginDesc") }}</p>
