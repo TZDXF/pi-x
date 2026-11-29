@@ -34,8 +34,17 @@
 }
 /* data-platform 由 src/lib/platform.ts 在确认运行在 macOS 桌面端后写入。 */
 :root[data-platform="macos"] {
-  --titlebar-height: 28px;
-  --titlebar-lead: 76px;
+  /* 界面缩放（TZD-168）下红绿灯要对得上：page zoom 只缩放 CSS px，AppKit 的原生
+     红绿灯不跟着变。若这里写死 28px / 76px，缩放后标题栏会线性变高（200% 时 56pt，
+     灯贴在栏最上沿）或变矮（50% 时 14pt，栏比灯还矮），lead 也会缩到 38pt，自绘按钮
+     直接压到绿灯上。按缩放因子反向折算后，渲染到屏幕的 device px 恒定：标题栏高度
+     与红绿灯始终对齐，lead 也始终够宽 —— 与 Safari / Chrome 的 page zoom 一致
+     （内容缩放，窗口 chrome 不动）。
+     `--ui-zoom-factor` 由 src/lib/uiZoom.ts 在首帧前写到根元素；缺失时用 1 兜底
+     （浏览器预览 / 远程端 / 首帧前的 100% 都是这个值，行为与未引入缩放时一致）。 */
+  --ui-zoom-factor: 1;
+  --titlebar-height: calc(28px / var(--ui-zoom-factor));
+  --titlebar-lead: calc(76px / var(--ui-zoom-factor));
 }
 
 html,

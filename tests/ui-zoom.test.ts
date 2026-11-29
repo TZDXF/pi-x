@@ -1,6 +1,7 @@
 import { afterEach, expect, test, vi } from "vitest"
 import { readFileSync } from "node:fs"
 import {
+  chromeMetrics,
   clampZoomPercent,
   eventZoomCombos,
   matchUiZoomAction,
@@ -129,6 +130,33 @@ test("clamp and serialization keep the stored value inside the allowed range", (
   expect(clampZoomPercent(Number.POSITIVE_INFINITY)).toBe(100)
   expect(serializeZoomPercent(110)).toBe("110")
   expect(serializeZoomPercent(500)).toBe("200")
+})
+
+// ---- macOS 窗口 chrome 的几何（TZD-168 追加：缩放时红绿灯要对得上） ----
+
+test("chromeMetrics folds the titlebar back by the zoom factor so the traffic lights stay put", () => {
+  // 平台事实：page zoom 只缩放 CSS px，AppKit 的原生红绿灯不受影响。所以标题栏高度与
+  // 红绿灯占位必须按缩放反向折算，渲染到屏幕的 device px 才恒定（dpr = 2）：
+  //   50%  → 56px CSS → 56 device px，与 100% 的设计态一致
+  //   200% → 14px CSS → 28 device px，仍然够放 27 device px 高的三颗灯
+  expect(chromeMetrics(50)).toEqual({ factor: 0.5, titlebarHeight: 56, titlebarLead: 152 })
+  expect(chromeMetrics(100)).toEqual({ factor: 1, titlebarHeight: 28, titlebarLead: 76 })
+  expect(chromeMetrics(160)).toEqual({ factor: 1.6, titlebarHeight: 17.5, titlebarLead: 47.5 })
+  expect(chromeMetrics(200)).toEqual({ factor: 2, titlebarHeight: 14, titlebarLead: 38 })
+
+  // 渲染到屏幕的 device px 恒定：标题栏 56、lead 152，四档都一样。
+  for (const percent of [50, 100, 160, 200]) {
+    const metrics = chromeMetrics(percent)
+    expect(Math.round(metrics.titlebarHeight * metrics.factor * 2)).toBe(56)
+    expect(Math.round(metrics.titlebarLead * metrics.factor * 2)).toBe(152)
+  }
+
+  // 非法值回落到 100%（不能写出除零的 calc 值）。
+  expect(chromeMetrics(Number.NaN)).toEqual(chromeMetrics(100))
+  expect(chromeMetrics(Number.POSITIVE_INFINITY)).toEqual(chromeMetrics(100))
+  // 越界先夹紧：低于 50% 按 50%、高于 200% 按 200%，不会出现把标题栏折成负数的因子。
+  expect(chromeMetrics(10)).toEqual(chromeMetrics(50))
+  expect(chromeMetrics(300)).toEqual(chromeMetrics(200))
 })
 
 // ---- 偏好值解析 / 回落（验收判据 4） ----
@@ -346,6 +374,60 @@ test("the same key reaches the action once zoomIn is rebound away from `ctrl+=`"
   expect(zoom.uiZoomPercent.value).toBe(100)
 })
 
+test("the zoom factor is written to the root element before the first frame", async () => {
+  // macOS 的窗口 chrome 靠根元素上的 `--ui-zoom-factor` 反向折算（见 base.css）。
+  // 这里断言「首帧前就有值」：偏好恢复那一次 `onChange` 同步就把变量写到 <html>，
+  // 不是等 webview 命令回来才写（否则会先按 100% 的标题栏画一帧再跳）。
+  const root = {
+    props: new Map<string, string>(),
+    style: {
+      setProperty(name: string, value: string) {
+        root.props.set(name, value)
+      },
+    },
+  }
+  vi.stubGlobal("document", { documentElement: root })
+
+  const zoom = await zoomHarness({ uiZoom: "50" })
+  // 恢复时同步写入正确的因子，此时 webview 命令还在队列里。
+  expect(root.props.get("--ui-zoom-factor")).toBe("0.5")
+  expect(zoom.uiZoomChromeMetrics()).toEqual({ factor: 0.5, titlebarHeight: 56, titlebarLead: 152 })
+  await zoom.flushUiZoom()
+  expect(mocks.zoom).toEqual([0.5])
+
+  // 每次级别变化都跟着更新（缩放动作走偏好写入 → onChange）。
+  await zoom.applyUiZoomAction("in")
+  expect(root.props.get("--ui-zoom-factor")).toBe("0.6")
+  await zoom.applyUiZoomAction("reset")
+  expect(root.props.get("--ui-zoom-factor")).toBe("1")
+})
+
+test("browser preview keeps --ui-zoom-factor at 1 so the window chrome is unchanged there", async () => {
+  const root = {
+    props: new Map<string, string>(),
+    style: {
+      setProperty(name: string, value: string) {
+        root.props.set(name, value)
+      },
+    },
+  }
+  vi.stubGlobal("document", { documentElement: root })
+  mocks.desktop = false
+  mocks.preferences = {}
+  mocks.writes = []
+  mocks.zoom = []
+  mocks.zoomFailures = 0
+  vi.resetModules()
+  const { initializeConfigPreferences } = await import("@/lib/configPreference")
+  await initializeConfigPreferences()
+  const zoom = await import("@/lib/uiZoom")
+  // 浏览器预览没有 page zoom：因子恒为 1，macOS 分支的 calc() 等价于原来的 28px/76px。
+  expect(root.props.get("--ui-zoom-factor")).toBe("1")
+  await zoom.applyUiZoomAction("in")
+  expect(root.props.get("--ui-zoom-factor")).toBe("1.1")
+  expect(mocks.zoom).toEqual([])
+})
+
 test("browser preview / remote keeps the preference but never touches the webview", async () => {
   mocks.desktop = false
   mocks.preferences = {}
@@ -388,4 +470,29 @@ test("the zoom keys are wired ahead of the phase/dialog gates in the global hand
   expect(zoomDispatch).toBeLessThan(handler.indexOf("ui.activeDialog"))
   // 既有的 dialog 抑制保持原样。
   expect(handler).toContain("if (ui.activeDialog) return")
+})
+
+test("the macOS chrome variables are derived from the zoom factor without touching other platforms", () => {
+  const css = readFileSync(new URL("../src/styles/base.css", import.meta.url), "utf8")
+  const macosStart = css.indexOf(':root[data-platform="macos"]')
+  expect(macosStart).toBeGreaterThan(0)
+  const macosBlock = css.slice(macosStart, css.indexOf("}", macosStart))
+  // macOS 分支按缩放反向折算，并由 1 兜底。
+  expect(macosBlock).toContain("--ui-zoom-factor: 1")
+  expect(macosBlock).toContain("calc(28px / var(--ui-zoom-factor))")
+  expect(macosBlock).toContain("calc(76px / var(--ui-zoom-factor))")
+  // 公共分支保持 36px / 0px：Windows、Linux 与浏览器预览不受影响。
+  const commonStart = css.indexOf(":root {")
+  const commonBlock = css.slice(commonStart, css.indexOf("}", commonStart))
+  expect(commonBlock).toContain("--titlebar-height: 36px")
+  expect(commonBlock).toContain("--titlebar-lead: 0px")
+  expect(commonBlock).not.toContain("--ui-zoom-factor")
+  expect(commonBlock).not.toContain("calc(")
+
+  // 首帧无跳变：缩放模块的加载必须在 createApp 之前（与平台探测同理）。
+  const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8")
+  const zoomImport = main.indexOf('await import("./lib/uiZoom")')
+  expect(zoomImport).toBeGreaterThan(0)
+  expect(zoomImport).toBeLessThan(main.indexOf("createApp(RemoteEntry)"))
+  expect(zoomImport).toBeGreaterThan(main.indexOf("await initializeConfigPreferences()"))
 })

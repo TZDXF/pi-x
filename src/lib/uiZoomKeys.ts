@@ -148,6 +148,46 @@ export function parseZoomPercent(raw: string | null | undefined): number {
   return Math.round(value)
 }
 
+// ---- macOS 窗口 chrome 的几何（TZD-168 成员追加：缩放时红绿灯要对得上） ----
+//
+// 平台事实：webview 的 page zoom 只缩放 CSS px，**不影响** AppKit 画的窗口红绿灯。
+// 所以 `--titlebar-height` / `--titlebar-lead` 若原样写入 CSS px，会被 page zoom 一起
+// 放大/缩小：50% 时标题栏只剩 14pt（灯比栏还"高"），200% 时变成 56pt（灯贴在栏最上沿），
+// 50% 的 lead 也从 76pt 缩到 38pt，自绘按钮直接压到绿灯上。
+//
+// 因此 macOS 上把这两个基准尺寸按缩放因子**反向**折算（见 `src/styles/base.css` 的
+// `calc(28px / var(--ui-zoom-factor))`），渲染到屏幕上的 device px 恒定，红绿灯始终
+// 与标题栏垂直居中；这与 Safari / Chrome 的 page zoom 一致：内容缩放，窗口 chrome 不动。
+
+/** 100% 缩放下的 macOS 标题栏高度（CSS px，设计态）。 */
+export const MACOS_TITLEBAR_HEIGHT_CSS_PX = 28
+/** 100% 缩放下的 macOS 红绿灯占位宽度（CSS px）：AppKit 从 x=9 画三颗 14pt 按钮。 */
+export const MACOS_TITLEBAR_LEAD_CSS_PX = 76
+
+export interface ChromeMetrics {
+  /** page zoom 因子（1 = 100%）：CSS px 渲染时会乘以它。 */
+  factor: number
+  /** 反向折算后的标题栏高度（CSS px）：page zoom 后仍是 28pt。 */
+  titlebarHeight: number
+  /** 反向折算后的红绿灯占位（CSS px）：page zoom 后仍留出原生红绿灯的宽度。 */
+  titlebarLead: number
+}
+
+/**
+ * 缩放百分比 → macOS 窗口 chrome 的反向折算尺寸。
+ *
+ * 越界与非法值先按 `clampZoomPercent` 处理（NaN / Infinity 回落到 100%），因此返回值
+ * 恒为有限的 0.5–2 因子，不会写出 `calc()` 除零的无效声明。
+ */
+export function chromeMetrics(percent: number): ChromeMetrics {
+  const factor = clampZoomPercent(percent) / 100
+  return {
+    factor,
+    titlebarHeight: MACOS_TITLEBAR_HEIGHT_CSS_PX / factor,
+    titlebarLead: MACOS_TITLEBAR_LEAD_CSS_PX / factor,
+  }
+}
+
 /** 序列化成整数百分比字符串，写回时同样夹紧边界。 */
 export function serializeZoomPercent(percent: number): string {
   return String(clampZoomPercent(percent))

@@ -17,6 +17,7 @@
 import { createConfigPreference } from "@/lib/configPreference"
 import { isShortcutModified, isZoomActionId, resolveShortcut, shortcutCombo } from "@/lib/shortcuts"
 import {
+  chromeMetrics,
   clampZoomPercent,
   eventZoomCombos,
   matchUiZoomAction,
@@ -24,6 +25,7 @@ import {
   parseZoomPercent,
   serializeZoomPercent,
   UI_ZOOM_DEFAULT_PERCENT,
+  type ChromeMetrics,
   type UiZoomAction,
   type UiZoomBindings,
 } from "@/lib/uiZoomKeys"
@@ -63,6 +65,37 @@ function applyToWebview(percent: number) {
     })
 }
 
+/** `--ui-zoom-factor` 的变量名：CSS 与测试共用。 */
+const UI_ZOOM_FACTOR_VAR = "--ui-zoom-factor"
+
+/**
+ * 把当前缩放因子写到根元素（`--ui-zoom-factor`），供 macOS 的窗口 chrome 反向折算。
+ *
+ * 为什么要写：page zoom 只缩放 CSS px，AppKit 的原生红绿灯不受影响。若标题栏按原尺寸
+ * 写 CSS px，缩放后标题栏会变高/变矮而灯不动（50% 时栏比灯矮、200% 时灯贴到栏最上沿），
+ * 50% 时 `--titlebar-lead` 也缩到 38pt，自绘按钮会压到绿灯上。`src/styles/base.css` 的
+ * `:root[data-platform="macos"]` 用 `calc(28px / var(--ui-zoom-factor))` 把它折回去，
+ * 渲染到屏幕的 device px 恒定 → 红绿灯始终与标题栏垂直居中，也与 Safari / Chrome 的
+ * page zoom（内容缩放、chrome 不动）一致。非 macOS 平台不引用这个变量，写它无副作用；
+ * 浏览器预览 / 远程端恒为 1，行为与今天完全一样。
+ *
+ * 首帧前必须有值：`main.ts` 在 `createApp` 之前 `await import("./lib/uiZoom")`，而
+ * `createConfigPreference` 在创建时立刻 `sync()` 一次（调用这里的 `onChange`），
+ * 所以第一帧就是已对齐的状态，不会先按 100% 画一次再跳。
+ */
+function syncChromeMetrics(percent: number): ChromeMetrics {
+  const metrics = chromeMetrics(percent)
+  if (typeof document !== "undefined") {
+    document.documentElement.style.setProperty(UI_ZOOM_FACTOR_VAR, String(metrics.factor))
+  }
+  return metrics
+}
+
+/** 当前窗口 chrome 的折算结果（设置页/测试读这里；也用于断言首帧顺序）。 */
+export function uiZoomChromeMetrics(percent = uiZoomPercent.value): ChromeMetrics {
+  return chromeMetrics(percent)
+}
+
 /** 等待已排队的缩放命令落地（测试用；生产路径不阻塞）。 */
 export function flushUiZoom(): Promise<void> {
   return pendingApply
@@ -75,12 +108,18 @@ const preference = createConfigPreference<number>({
   serialize: serializeZoomPercent,
   // 创建时、每次写入与外部快照（另一窗口 / 远程端）都会触发，缩放始终跟随偏好。
   onChange: value => {
+    // 先钉住窗口 chrome（同步、无 IPC），再下发 webview 缩放。
+    syncChromeMetrics(value)
     applyToWebview(value)
   },
 })
 
 /** 当前缩放百分比（100 表示 100%）；设置页与测试读这里。 */
 export const uiZoomPercent = preference.value
+
+// 创建偏好时 `sync()` 已经写过一次；这里再写一次是为「偏好读取被前置初始化短路」与
+// 热更新重载模块两种情况兜底，保证根元素上的因子不会缺失（默认 1 = 今天的行为）。
+syncChromeMetrics(uiZoomPercent.value)
 
 /**
  * 一次缩放动作：先夹紧下一步（边界处静默停住），值没变就不写偏好，
