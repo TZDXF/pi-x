@@ -69,11 +69,12 @@ test("Pi trust handles resources, parent inheritance, and explicit denial", { sk
   call({ op: "trust_save", project, trusted: true, trustParent: true })
   expect(call({ op: "trust_status", project }).decision).toBe(true)
   let stored = JSON.parse(readFileSync(join(agent, "trust.json"), "utf8"))
-  expect(stored[root]).toBe(true)
+  // pi's trust store keys are realpath'd (e.g. /var vs /private/var on macOS)
+  expect(stored[realpathSync(root)]).toBe(true)
   call({ op: "trust_save", project, trusted: false, trustParent: false })
   expect(call({ op: "trust_status", project }).decision).toBe(false)
   stored = JSON.parse(readFileSync(join(agent, "trust.json"), "utf8"))
-  expect(stored[project]).toBe(false)
+  expect(stored[realpathSync(project)]).toBe(false)
 })
 
 test(

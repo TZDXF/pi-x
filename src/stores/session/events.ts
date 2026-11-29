@@ -482,6 +482,11 @@ export function createEventHandler(ctx: EventContext) {
         customEntryAppended(ev.entry)
         const entry = uiEntryFromAppendedEntry(ev.entry, nextId(), Date.now())
         if (entry) entries.value.push(entry)
+        // pi 1.6.0+ also delivers entries appended by `session_start` handlers
+        // on new_session/switch/fork, possibly after our init already synced
+        // the file's mtime. The write was pi's own, so re-sync here or the
+        // watcher mistakes it for an external edit and rebuilds the worker.
+        void syncSessionFile()
         break
       }
 
