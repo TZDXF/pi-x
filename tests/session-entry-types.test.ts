@@ -159,6 +159,20 @@ test("entry_appended materializes model_change without touching extension entrie
   expect(store.entries[1]).toMatchObject({ kind: "model_change", provider: "p", modelId: "m" })
 })
 
+test("entry_appended re-syncs the session mtime so pi's own writes are not external edits", async () => {
+  // pi ≥1.6.0 delivers session_start appends on new_session/switch/fork,
+  // possibly after the client's init already synced the mtime; without a
+  // re-sync the watcher would mistake the write for an external edit and
+  // rebuild the worker.
+  const store = await sessionHarness()
+  expect(store.syncedSessionMtime).toBeNull()
+  store.handleEvent({
+    type: "entry_appended",
+    entry: { type: "custom", customType: "vendor.session-init", data: {} },
+  })
+  await vi.waitFor(() => expect(store.syncedSessionMtime).toBe(12345))
+})
+
 test("responseTurns hides markers, keeps model changes as dividers and grouping predictable", async () => {
   const { responseTurns } = await import("@/lib/responseTurns")
   const entries = [
