@@ -160,8 +160,12 @@ test("macOS drops the self-drawn window buttons and reserves room for the traffi
   const base = read("../src/styles/base.css")
   const defaults = base.match(/:root \{\n  --titlebar-height: (\d+)px;\n/)![1]
   expect(defaults, "Windows / Linux keep the 36px title bar").toBe("36")
-  const macos = base.match(/:root\[data-platform="macos"\] \{\n  --titlebar-height: (\d+)px;\n/)![1]
+  // macOS 的 28pt / 76pt 设计态改为按缩放因子反向折算（TZD-168：红绿灯不随 page zoom 变），
+  // 100%（`--ui-zoom-factor: 1`）时仍是 28pt / 76pt。
+  const macos = base.match(/:root\[data-platform="macos"\] \{[\s\S]*?--titlebar-height: calc\((\d+)px \//)![1]
   expect(Number(macos), "macOS uses the compact ~28pt title bar").toBe(28)
+  const lead = base.match(/--titlebar-lead: calc\((\d+)px \//)![1]
+  expect(Number(lead), "macOS reserves 76pt for the native traffic lights").toBe(76)
 
   // 顶部让位与贴着标题栏下沿的覆盖层共用同一个变量，改高度不会漏改。
   expect(read("../src/App.vue")).toContain('style="padding-top: var(--titlebar-height)"')

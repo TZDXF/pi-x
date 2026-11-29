@@ -186,7 +186,7 @@ pub fn app_config_save(app: AppHandle, mut config: AppConfig) -> Result<(), Stri
     Ok(())
 }
 
-const PREFERENCE_KEYS: [&str; 12] = [
+const PREFERENCE_KEYS: [&str; 13] = [
     "locale",
     "theme",
     "terminalTheme",
@@ -200,6 +200,8 @@ const PREFERENCE_KEYS: [&str; 12] = [
     "processDetail",
     // Markdown 代码块的全局自动换行（TZD-133），值域 "1"/"0"。
     "markdownCodeWrap",
+    // 整体界面缩放（TZD-168），值域为 50–200 的整数百分比字符串。
+    "uiZoom",
 ];
 
 /// Persist one settings-page preference without racing unrelated config fields.
@@ -396,6 +398,7 @@ mod tests {
             "runningBehavior",
             "processDetail",
             "markdownCodeWrap",
+            "uiZoom",
         ] {
             assert!(PREFERENCE_KEYS.contains(&key), "missing preference key: {key}");
         }
