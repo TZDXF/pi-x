@@ -22,8 +22,9 @@ test("the usage command scans pi session files and serves both transports", () =
   const usage = readFileSync(new URL("../src-tauri/src/usage.rs", import.meta.url), "utf8")
   const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8")
   const dispatch = readFileSync(new URL("../src-tauri/src/remote/dispatch/mod.rs", import.meta.url), "utf8")
-  // 扫描器走 pi 会话目录（尊重 PI_CODING_AGENT_DIR），mtime 缓存不落盘。
-  expect(usage).toMatch(/agent_dir\(\)\.join\("sessions"\)/)
+  // 扫描器复用 sessions::SessionLocations 的默认/自定义目录发现，mtime 缓存不落盘。
+  expect(usage).toMatch(/SessionLocations::for_project/)
+  expect(usage).toMatch(/SessionLocations::all\(\)/)
   expect(usage).toMatch(/pub async fn usage_summary\(days: Option<u32>, project: Option<String>\)/)
   expect(usage).toMatch(/OnceLock<Mutex<HashMap<PathBuf, SessionUsage>>>/)
   expect(lib).toMatch(/usage::usage_summary/)

@@ -4,8 +4,7 @@
 //! output are deliberately excluded so a query finds conversation content,
 //! not implementation details embedded in a session recording.
 
-use crate::sessions::{read_session_meta, SessionMeta};
-use crate::trust::agent_dir;
+use crate::sessions::{read_session_meta, SessionLocations, SessionMeta};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
@@ -26,38 +25,26 @@ pub struct SessionSearchHit {
 
 #[tauri::command]
 pub async fn session_search(query: String) -> Result<Vec<SessionSearchHit>, String> {
-    tokio::task::spawn_blocking(move || search_root(&agent_dir().join("sessions"), &query))
+    tokio::task::spawn_blocking(move || search_locations(&SessionLocations::all(), &query))
         .await
         .map_err(|e| format!("session search failed: {e}"))?
 }
 
+#[cfg(test)]
 fn search_root(root: &Path, query: &str) -> Result<Vec<SessionSearchHit>, String> {
+    search_locations(&SessionLocations::default_only(root.into()), query)
+}
+
+fn search_locations(
+    locations: &SessionLocations,
+    query: &str,
+) -> Result<Vec<SessionSearchHit>, String> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    let mut files = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let path = entry.path();
-            if kind.is_dir() {
-                pending.push(path);
-            } else if kind.is_file()
-                && path.extension().and_then(|ext| ext.to_str()) == Some("jsonl")
-            {
-                files.push(path);
-            }
-        }
-    }
-
-    let mut hits = files
+    let mut hits = locations
+        .files()
         .iter()
         .filter_map(|path| search_file(path, &query).ok().flatten())
         .collect::<Vec<_>>();

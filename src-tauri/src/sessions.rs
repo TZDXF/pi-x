@@ -1,12 +1,7 @@
-//! Scan `~/.pi/agent/sessions/` for session files belonging to a project.
-//!
-//! Layout: `<agent-dir>/sessions/<encoded-cwd>/<timestamp>_<uuid>.jsonl`.
-//! The encoding of the cwd in directory names is an implementation detail of
-//! pi, so we don't reconstruct it — instead we read each file's first line
-//! (the session header JSON) and filter by its `cwd` field.
+//! Find Pi sessions in the default store and configured session directories.
+//! Filter by the session header's cwd, not Pi's encoded directory name.
 
 use crate::errors::{error_code, pix_error, pix_error_detail};
-use crate::trust::agent_dir;
 use dunce::canonicalize;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,6 +15,8 @@ use tauri::{AppHandle, Manager};
 /// 会话文件手术（rewind/重命名），需经运行中 runtime 的 RPC 传输完成；
 /// 实现见 `edit.rs`，由 `crate::rpc` 池层调用。
 pub(crate) mod edit;
+mod locations;
+pub(crate) use locations::SessionLocations;
 
 #[cfg(test)]
 const MAX_SESSIONS: usize = 50;
@@ -129,14 +126,9 @@ pub(crate) fn normalize(p: &Path) -> Option<String> {
         .map(|s| s.to_string_lossy().to_string())
 }
 
-/// Reject paths outside the pi sessions directory (or non-session files).
+/// Reject paths outside Pi's default store or the owning project's custom directory.
 pub(crate) fn validate_session_path(file: &str) -> Result<PathBuf, String> {
-    let path = canonicalize(file).map_err(|e| e.to_string())?;
-    let root = canonicalize(agent_dir().join("sessions")).map_err(|e| e.to_string())?;
-    if !path.starts_with(root) || path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-        return Err(pix_error("sessionPathInvalid", "无效的会话路径"));
-    }
-    Ok(path)
+    locations::validate(file)
 }
 
 /// List sessions whose `cwd` matches `project`, newest creation time first.
@@ -148,11 +140,13 @@ pub async fn list(project: String) -> Result<Vec<SessionMeta>, String> {
 /// statistics and this action share the same global on-disk scope, independent
 /// of the projects currently registered in the sidebar.
 pub async fn list_unarchived() -> Result<Vec<SessionMeta>, String> {
-    let root = agent_dir().join("sessions");
-    let root_exists = root.is_dir();
-    let rows = tokio::task::spawn_blocking(move || list_sessions(&root, None, None, false))
-        .await
-        .map_err(|e| format!("session scan failed: {e}"))??;
+    let (rows, root_exists) = tokio::task::spawn_blocking(move || {
+        let locations = SessionLocations::all();
+        let root_exists = locations.default.is_dir() || locations.custom().next().is_some();
+        Ok::<_, String>((list_sessions_at(&locations, None, None, false)?, root_exists))
+    })
+    .await
+    .map_err(|e| format!("session scan failed: {e}"))??;
     // 归档阶段诊断：只记录计数与根目录是否存在，不写路径或会话标识。
     // 用户点“全部归档”却无任何反应时，这行日志可区分“枚举为空/根目录不同”。
     crate::logs::write(
@@ -180,7 +174,9 @@ async fn list_with_options(project: String) -> Result<Vec<SessionMeta>, String> 
         normalize(Path::new(&project)).ok_or_else(|| format!("invalid project path: {project}"))?;
 
     tokio::task::spawn_blocking(move || {
-        list_project_history(&agent_dir().join("sessions"), &project_norm)
+        let locations = SessionLocations::for_project(Path::new(&project_norm));
+        crate::session_watch::watch_locations(&locations);
+        list_project_history(&locations, &project_norm)
     })
     .await
     .map_err(|e| format!("session scan failed: {e}"))?
@@ -189,8 +185,11 @@ async fn list_with_options(project: String) -> Result<Vec<SessionMeta>, String> 
 /// Both layouts share this history. The sidebar folds rows in the UI, so a
 /// backend cap would make older sessions unreachable even after expanding.
 /// Keep archived metadata too, to suppress still-live archived runtimes.
-fn list_project_history(root: &Path, project_norm: &str) -> Result<Vec<SessionMeta>, String> {
-    list_project_sessions(root, project_norm, None, true)
+fn list_project_history(
+    locations: &SessionLocations,
+    project_norm: &str,
+) -> Result<Vec<SessionMeta>, String> {
+    list_sessions_at(locations, Some(project_norm), None, true)
 }
 
 fn creation_time(timestamp: Option<&str>) -> i64 {
@@ -200,70 +199,67 @@ fn creation_time(timestamp: Option<&str>) -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
 fn list_project_sessions(
     sessions_root: &Path,
     project_norm: &str,
     limit: Option<usize>,
     include_archived: bool,
 ) -> Result<Vec<SessionMeta>, String> {
-    list_sessions(
-        sessions_root,
-        Some(project_norm),
-        limit,
-        include_archived,
-    )
+    list_sessions(sessions_root, Some(project_norm), limit, include_archived)
 }
 
+#[cfg(test)]
 fn list_sessions(
     sessions_root: &Path,
     project_norm: Option<&str>,
     limit: Option<usize>,
     include_archived: bool,
 ) -> Result<Vec<SessionMeta>, String> {
+    list_sessions_at(
+        &SessionLocations::default_only(sessions_root.into()),
+        project_norm,
+        limit,
+        include_archived,
+    )
+}
+
+fn list_sessions_at(
+    locations: &SessionLocations,
+    project_norm: Option<&str>,
+    limit: Option<usize>,
+    include_archived: bool,
+) -> Result<Vec<SessionMeta>, String> {
     let mut candidates = Vec::new();
-    let dirs = match std::fs::read_dir(sessions_root) {
-        Ok(d) => d,
-        Err(_) => return Ok(Vec::new()), // no sessions yet
-    };
-    for dir in dirs.flatten() {
-        let Ok(files) = std::fs::read_dir(dir.path()) else {
+    for path in locations.files() {
+        // Only sessions managed by PiX have a presentation sidecar.
+        if !has_sidecar(&path) {
             continue;
-        };
-        for f in files.flatten() {
-            let path = f.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let mtime = mtime_ms(&path);
-            // Inspect only the header until the creation order and limit are
-            // known; avoid scanning every session's transcript for its title.
-            let (cwd, created) = if let Some(meta) = cached_meta(&path, mtime) {
-                (meta.cwd, creation_time(meta.timestamp.as_deref()))
-            } else {
-                let Some(header) = read_session_header(&path) else {
-                    continue;
-                };
-                (
-                    header
-                        .get("cwd")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    creation_time(header.get("timestamp").and_then(Value::as_str)),
-                )
-            };
-            if project_norm
-                .is_some_and(|project| normalize(Path::new(&cwd)).unwrap_or(cwd) != project)
-            {
-                continue;
-            }
-            // 只展示 PiX 纳管的会话（带 .pix.json sidecar）；pi CLI 等其他
-            // 入口直接创建的会话没有 sidecar，不出现在项目会话列表里。
-            if !has_sidecar(&path) {
-                continue;
-            }
-            candidates.push((path, mtime, created));
         }
+        let mtime = mtime_ms(&path);
+        // Inspect only the header until the creation order and limit are
+        // known; avoid scanning every session's transcript for its title.
+        let (cwd, created) = if let Some(meta) = cached_meta(&path, mtime) {
+            (meta.cwd, creation_time(meta.timestamp.as_deref()))
+        } else {
+            let Some(header) = read_session_header(&path) else {
+                continue;
+            };
+            (
+                header
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                creation_time(header.get("timestamp").and_then(Value::as_str)),
+            )
+        };
+        if project_norm
+            .is_some_and(|project| normalize(Path::new(&cwd)).unwrap_or(cwd) != project)
+        {
+            continue;
+        }
+        candidates.push((path, mtime, created));
     }
     candidates.sort_by(|a, b| b.2.cmp(&a.2).then(b.0.cmp(&a.0)));
     let mut out = Vec::new();
@@ -458,25 +454,15 @@ pub(crate) fn invalidate_meta_cache(path: &Path) {
 /// List archived sessions across all projects (newest first).
 pub async fn list_archived() -> Result<Vec<SessionMeta>, String> {
     tokio::task::spawn_blocking(move || {
-        let sessions_root = agent_dir().join("sessions");
-        let mut candidates: Vec<(PathBuf, u64)> = Vec::new();
-
-        let dirs = match std::fs::read_dir(&sessions_root) {
-            Ok(d) => d,
-            Err(_) => return Ok(Vec::new()), // no sessions yet
-        };
-        for dir in dirs.flatten() {
-            let Ok(files) = std::fs::read_dir(dir.path()) else {
-                continue;
-            };
-            for f in files.flatten() {
-                let p = f.path();
-                if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                    continue;
-                }
-                candidates.push((p.clone(), mtime_ms(&p)));
-            }
-        }
+        let mut candidates: Vec<_> = SessionLocations::all()
+            .files()
+            .into_iter()
+            .filter(|path| has_sidecar(path))
+            .map(|path| {
+                let mtime = mtime_ms(&path);
+                (path, mtime)
+            })
+            .collect();
 
         // newest first, then keep only archived sessions
         candidates.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
@@ -1674,7 +1660,8 @@ if (request.op === 'read') {
         };
         let legacy =
             ids(list_project_sessions(&sessions_root, &project_norm, Some(50), true).unwrap());
-        let history = ids(list_project_history(&sessions_root, &project_norm).unwrap());
+        let locations = SessionLocations::default_only(sessions_root.clone());
+        let history = ids(list_project_history(&locations, &project_norm).unwrap());
         let bulk = ids(list_sessions(&sessions_root, None, None, false).unwrap());
         let expected = active.iter().map(|id| id.as_str().unwrap().to_string()).collect();
         assert!(legacy.is_empty()); // Reproduces the original empty sidebar.
@@ -1704,7 +1691,7 @@ if (request.op === 'read') {
         );
         // Re-read the same root (warm cache); no data is rewritten by listing.
         assert_eq!(
-            ids(list_project_history(&sessions_root, &project_norm).unwrap()),
+            ids(list_project_history(&locations, &project_norm).unwrap()),
             history
         );
         std::fs::remove_dir_all(root).unwrap();

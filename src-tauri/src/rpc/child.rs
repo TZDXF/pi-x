@@ -15,6 +15,7 @@ use crate::ssh::backend::RemoteEndpoint;
 use crate::ssh::transport::{classify_failure, AuthMethod, SshError, SshErrorKind};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -241,6 +242,10 @@ async fn process_spawn_impl(
             // Prefer the resolved launcher (node + cli.js); never route npm .cmd
             // shims through cmd.exe — its shim trick can exit silently under pipes.
             let mut cmd = pi_locate::command_for(pi)?;
+            if let Some(dir) = crate::sessions::SessionLocations::custom_for_spawn(Path::new(project))
+            {
+                cmd.arg("--session-dir").arg(dir);
+            }
             cmd.args(&args);
 
             cmd.current_dir(project);

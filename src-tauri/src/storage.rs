@@ -2,6 +2,7 @@ use serde::Serialize;
 use std::path::Path;
 
 use crate::errors::pix_error;
+use crate::sessions::SessionLocations;
 
 mod webview_cache;
 
@@ -54,54 +55,43 @@ fn add_file(category: &mut StorageCategory, path: &Path) -> bool {
     true
 }
 
-fn is_jsonl(path: &Path) -> bool {
-    path.extension().and_then(|s| s.to_str()) == Some("jsonl")
-}
-
 /// Count only well-formed PiX-managed sessions eligible for the session lists.
 /// Each JSONL and its presentation sidecar stay in the same archive category.
-fn scan_sessions(root: &Path) -> [StorageCategory; 2] {
+fn scan_sessions(locations: &SessionLocations) -> [StorageCategory; 2] {
     let mut active = category("sessions");
     let mut archived = category("archivedSessions");
-    let Ok(projects) = std::fs::read_dir(root) else {
-        return [active, archived];
-    };
-    for project in projects.flatten() {
-        if !project.file_type().is_ok_and(|kind| kind.is_dir()) {
+    for path in locations.files() {
+        if !crate::sessions::has_sidecar(&path)
+            || crate::sessions::read_session_header(&path).is_none()
+        {
             continue;
         }
-        let Ok(files) = std::fs::read_dir(project.path()) else {
+        let Ok(presentation) = crate::sessions::read_presentation(&path) else {
             continue;
         };
-        for file in files.flatten() {
-            if !file.file_type().is_ok_and(|kind| kind.is_file()) || !is_jsonl(&file.path()) {
-                continue;
-            }
-            let path = file.path();
-            if !crate::sessions::has_sidecar(&path)
-                || crate::sessions::read_session_header(&path).is_none()
-            {
-                continue;
-            }
-            let Ok(presentation) = crate::sessions::read_presentation(&path) else {
-                continue;
-            };
-            let target = if presentation.archived {
-                &mut archived
-            } else {
-                &mut active
-            };
-            if add_file(target, &path) {
-                target.item_count = target.item_count.saturating_add(1);
-                add_file(target, &path.with_extension("pix.json"));
-            }
+        let target = if presentation.archived {
+            &mut archived
+        } else {
+            &mut active
+        };
+        if add_file(target, &path) {
+            target.item_count = target.item_count.saturating_add(1);
+            add_file(target, &path.with_extension("pix.json"));
         }
     }
     [active, archived]
 }
 
+#[cfg(test)]
 pub(crate) fn summary_at(sessions_root: &Path, webview_root: Option<&Path>) -> StorageSummary {
-    let [sessions, archived_sessions] = scan_sessions(sessions_root);
+    summarize(
+        &SessionLocations::default_only(sessions_root.into()),
+        webview_root,
+    )
+}
+
+fn summarize(locations: &SessionLocations, webview_root: Option<&Path>) -> StorageSummary {
+    let [sessions, archived_sessions] = scan_sessions(locations);
     let mut categories = vec![sessions, archived_sessions];
     if let Some(root) = webview_root {
         categories.push(webview_cache::scan(root));
@@ -112,72 +102,62 @@ pub(crate) fn summary_at(sessions_root: &Path, webview_root: Option<&Path>) -> S
     StorageSummary {
         total_bytes,
         categories,
-        sessions_directory: sessions_root.to_string_lossy().into_owned(),
+        sessions_directory: locations.default.to_string_lossy().into_owned(),
         scanned_at: chrono::Utc::now().timestamp_millis(),
     }
 }
 
-fn clean_archived(root: &Path) -> StorageCleanupResult {
+fn clean_archived(locations: &SessionLocations) -> StorageCleanupResult {
     let mut result = StorageCleanupResult::default();
-    let Ok(projects) = std::fs::read_dir(root) else {
-        return result;
-    };
     let _guard = match crate::sessions::PRESENTATION_LOCK.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    for project in projects.flatten() {
-        if !project.file_type().is_ok_and(|kind| kind.is_dir()) {
+    for path in locations.files() {
+        // Re-check under the same lock used by archive/restore operations.
+        let sidecar = path.with_extension("pix.json");
+        if !std::fs::symlink_metadata(&sidecar).is_ok_and(|metadata| metadata.is_file())
+            || !crate::sessions::read_presentation(&path)
+                .is_ok_and(|presentation| presentation.archived)
+            || crate::sessions::read_session_header(&path).is_none()
+        {
             continue;
         }
-        let Ok(files) = std::fs::read_dir(project.path()) else {
-            result.failed = result.failed.saturating_add(1);
-            continue;
-        };
-        for file in files.flatten() {
-            let path = file.path();
-            if !file.file_type().is_ok_and(|kind| kind.is_file()) || !is_jsonl(&path) {
+        let session_bytes = std::fs::symlink_metadata(&path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                result.freed_bytes = result.freed_bytes.saturating_add(session_bytes);
+                result.deleted_items = result.deleted_items.saturating_add(1);
+            }
+            Err(_) => {
+                result.failed = result.failed.saturating_add(1);
                 continue;
             }
-            // Re-check under the same lock used by archive/restore operations.
-            if !crate::sessions::read_presentation(&path)
-                .map(|presentation| presentation.archived)
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let session_bytes = std::fs::symlink_metadata(&path)
-                .map(|m| m.len())
-                .unwrap_or(0);
-            match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    result.freed_bytes = result.freed_bytes.saturating_add(session_bytes);
-                    result.deleted_items = result.deleted_items.saturating_add(1);
-                }
-                Err(_) => {
-                    result.failed = result.failed.saturating_add(1);
-                    continue;
-                }
-            }
-            let sidecar = path.with_extension("pix.json");
-            let sidecar_bytes = std::fs::symlink_metadata(&sidecar)
-                .map(|m| m.len())
-                .unwrap_or(0);
-            match std::fs::remove_file(&sidecar) {
-                Ok(()) => result.freed_bytes = result.freed_bytes.saturating_add(sidecar_bytes),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => result.failed = result.failed.saturating_add(1),
-            }
-            let _ = crate::session_file_rewind::delete_state_for_session(&path);
-            crate::sessions::invalidate_meta_cache(&path);
         }
+        let sidecar_bytes = std::fs::symlink_metadata(&sidecar)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        match std::fs::remove_file(&sidecar) {
+            Ok(()) => result.freed_bytes = result.freed_bytes.saturating_add(sidecar_bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => result.failed = result.failed.saturating_add(1),
+        }
+        let _ = crate::session_file_rewind::delete_state_for_session(&path);
+        crate::sessions::invalidate_meta_cache(&path);
     }
     result
 }
 
+#[cfg(test)]
 fn cleanup_at(sessions_root: &Path, kind: &str) -> Result<StorageCleanupResult, String> {
+    cleanup(&SessionLocations::default_only(sessions_root.into()), kind)
+}
+
+fn cleanup(locations: &SessionLocations, kind: &str) -> Result<StorageCleanupResult, String> {
     if kind == "archivedSessions" {
-        return Ok(clean_archived(sessions_root));
+        return Ok(clean_archived(locations));
     }
     Err(pix_error(
         "storageCategoryNotCleanable",
@@ -188,8 +168,8 @@ fn cleanup_at(sessions_root: &Path, kind: &str) -> Result<StorageCleanupResult, 
 #[tauri::command]
 pub async fn storage_summary() -> Result<StorageSummary, String> {
     tokio::task::spawn_blocking(move || {
-        summary_at(
-            &crate::trust::agent_dir().join("sessions"),
+        summarize(
+            &SessionLocations::all(),
             cfg!(windows)
                 .then(|| crate::data_dir::root().join("webview"))
                 .as_deref(),
@@ -228,11 +208,9 @@ pub async fn storage_cleanup(
         });
     }
     let _ = app;
-    tokio::task::spawn_blocking(move || {
-        cleanup_at(&crate::trust::agent_dir().join("sessions"), &kind)
-    })
-    .await
-    .map_err(|e| format!("storage cleanup failed: {e}"))?
+    tokio::task::spawn_blocking(move || cleanup(&SessionLocations::all(), &kind))
+        .await
+        .map_err(|e| format!("storage cleanup failed: {e}"))?
 }
 
 #[cfg(test)]

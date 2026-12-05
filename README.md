@@ -89,6 +89,8 @@ npm install -g --ignore-scripts @earendil-works/pi-coding-agent
 ```
 
 - 模型凭据沿用 Pi 配置，例如 `~/.pi/agent/auth.json` 或环境变量。当前 PiX 不代管订阅 OAuth 登录。
+- 会话目录沿用 Pi 的 `PI_CODING_AGENT_SESSION_DIR` 和全局／项目 `settings.json` 中的 `sessionDir`，相对路径以项目工作目录为基准。PiX 不搬迁已有会话。
+- 使用 Pi 1.8 的 MCP 无状态协议时，可在 MCP 服务器编辑器中选择 `2026-07-28`；默认由 Pi 自动协商。
 
 ### 常用命令
 

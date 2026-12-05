@@ -2,12 +2,14 @@
 //!
 //! 数据源是 pi 自己写入会话 JSONL 的内容（不复制、不落盘）：每条 assistant
 //! message 持久化 `usage { input, output, cacheRead, cacheWrite, totalTokens,
-//! cost { total, … } }` 与 `provider`/`model`；会话首行 header 携带 `cwd` 与
-//! 创建时间，`session_info` 条目携带会话名。扫描按条目时间戳过滤并聚合出
+//! cost { total, … } }` 与 `provider`/`model`；Pi 1.8 的 `type:"usage"` 条目
+//! （`appendUsage()`，如 cache warm / subagent）在顶层携带 `provider`/`model`
+//! 与内嵌 usage；会话首行 header 携带 `cwd` 与创建时间，`session_info` 条目
+//! 携带会话名。扫描按条目时间戳过滤并聚合出
 //! 总量、按天、按项目、按模型与会话明细；mtime 增量缓存只存内存，文件未变
 //! 不重复解析。远程项目（SSH/WSL/Docker）的会话在远端主机上，不在本模块范围。
 
-use crate::{sessions, trust::agent_dir};
+use crate::sessions::{self, SessionLocations};
 use chrono::{DateTime, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,7 +42,7 @@ impl UsageTotals {
         self.cache_write += usage.cache_write;
         self.total_tokens += usage.total_tokens;
         self.cost += usage.cost;
-        self.messages += 1;
+        self.messages += usage.messages;
     }
     fn add_aggregate(&mut self, other: &UsageTotals) {
         self.input += other.input;
@@ -105,7 +107,7 @@ pub struct UsageSummary {
     pub sessions: Vec<UsageSessionRow>,
 }
 
-/// 单条消息的用量数字；`total_tokens` 缺省时用各分项之和。
+/// 单条用量记录的数字；`total_tokens` 缺省时用各分项之和。
 struct EntryUsage {
     input: u64,
     output: u64,
@@ -114,10 +116,17 @@ struct EntryUsage {
     total_tokens: u64,
     cost: f64,
     model: Option<(String, String)>,
+    /// 计入助手消息数：assistant message 为 1；Pi 1.8 usage 条目只计量不计消息。
+    messages: u32,
 }
 
 /// 只把确实带用量字段的对象当 usage，避免把无关 JSON 当数据累计。
-fn entry_usage(value: &Value, provider: Option<&str>, model: Option<&str>) -> Option<EntryUsage> {
+fn entry_usage(
+    value: &Value,
+    provider: Option<&str>,
+    model: Option<&str>,
+    messages: u32,
+) -> Option<EntryUsage> {
     if !value.is_object() {
         return None;
     }
@@ -146,6 +155,7 @@ fn entry_usage(value: &Value, provider: Option<&str>, model: Option<&str>) -> Op
             }
             _ => None,
         },
+        messages,
     })
 }
 
@@ -163,7 +173,7 @@ impl DayUsage {
             let entry = self.models.entry(key.clone()).or_default();
             entry.0 += usage.total_tokens;
             entry.1 += usage.cost;
-            entry.2 += 1;
+            entry.2 += usage.messages;
         }
     }
 }
@@ -231,15 +241,22 @@ fn parse_session_usage(path: &Path, mtime: u64) -> Option<SessionUsage> {
                 Some("message") => {
                     let message = &entry["message"];
                     if message["role"].as_str() == Some("assistant") {
-                        if let Some(data) = entry_usage(&message["usage"], message["provider"].as_str(), message["model"].as_str()) {
+                        if let Some(data) = entry_usage(
+                            &message["usage"],
+                            message["provider"].as_str(),
+                            message["model"].as_str(),
+                            1,
+                        ) {
                             accumulate(&mut usage, entry_timestamp(&entry), &data);
                         }
                     }
                 }
-                // 兼容可能出现的独立 usage 条目（无模型归因）。
+                // Pi 1.8 UsageEntry（appendUsage）：顶层 provider/model 与内嵌
+                // usage；kind 任意，未知 kind 也按普通用量计入。缺少归因的旧式
+                // 条目仍计入总量，只是不进入按模型视图。
                 Some("usage") => {
                     let payload = if entry["usage"].is_object() { &entry["usage"] } else { &entry };
-                    if let Some(data) = entry_usage(payload, None, None) {
+                    if let Some(data) = entry_usage(payload, entry["provider"].as_str(), entry["model"].as_str(), 0) {
                         accumulate(&mut usage, entry_timestamp(&entry), &data);
                     }
                 }
@@ -263,33 +280,20 @@ fn accumulate(usage: &mut SessionUsage, ts: Option<i64>, data: &EntryUsage) {
     usage.days.entry(day).or_default().add(data);
 }
 
-fn list_session_files(root: &Path) -> Vec<(PathBuf, u64)> {
-    let mut files = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let path = entry.path();
-            if kind.is_dir() {
-                pending.push(path);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                let mtime = std::fs::metadata(&path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                files.push((path, mtime));
-            }
-        }
-    }
-    files.sort();
-    files
+fn session_files(locations: &SessionLocations) -> Vec<(PathBuf, u64)> {
+    locations
+        .files()
+        .into_iter()
+        .map(|path| {
+            let mtime = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            (path, mtime)
+        })
+        .collect()
 }
 
 /// mtime 增量缓存：文件未变时复用上次的解析结果，稳态下重复查询零解析成本。
@@ -405,27 +409,29 @@ fn summarize(
 pub async fn usage_summary(days: Option<u32>, project: Option<String>) -> Result<UsageSummary, String> {
     tokio::task::spawn_blocking(move || {
         let days = days.unwrap_or(30);
-        let project_norm = project.as_deref().and_then(|p| sessions::normalize(Path::new(p)));
-        scan(&agent_dir().join("sessions"), days, project_norm.as_deref())
+        // 项目目录可能已不存在（workspace 里残留的路径），此时保留传入值作为
+        // 过滤条件，避免退化成不带过滤的全量统计。
+        let project_filter = project
+            .as_deref()
+            .map(|p| sessions::normalize(Path::new(p)).unwrap_or_else(|| p.to_owned()));
+        let locations = match project_filter.as_deref() {
+            Some(project) => SessionLocations::for_project(Path::new(project)),
+            None => SessionLocations::all(),
+        };
+        scan_locations(&locations, days, project_filter.as_deref())
     })
     .await
     .map_err(|e| format!("usage scan failed: {e}"))?
 }
 
-/// 扫描会话根目录并聚合；根目录不存在（还没有任何会话）返回空汇总。
-fn scan(root: &Path, days: u32, project_norm: Option<&str>) -> Result<UsageSummary, String> {
-    if !root.is_dir() {
-        return Ok(UsageSummary {
-            totals: UsageTotals::default(),
-            sessions_scanned: 0,
-            truncated: false,
-            by_day: Vec::new(),
-            by_project: Vec::new(),
-            by_model: Vec::new(),
-            sessions: Vec::new(),
-        });
-    }
-    let files = list_session_files(root);
+/// 扫描默认会话库与自定义会话目录，并按 cwd 过滤项目后聚合；没有会话
+/// 文件时汇总为空。
+fn scan_locations(
+    locations: &SessionLocations,
+    days: u32,
+    project_norm: Option<&str>,
+) -> Result<UsageSummary, String> {
+    let files = session_files(locations);
     let cache = session_cache();
     let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
     let mut collected = Vec::with_capacity(files.len());
@@ -462,6 +468,11 @@ fn scan(root: &Path, days: u32, project_norm: Option<&str>) -> Result<UsageSumma
 }
 
 #[cfg(test)]
+fn scan(root: &Path, days: u32, project_norm: Option<&str>) -> Result<UsageSummary, String> {
+    scan_locations(&SessionLocations::default_only(root.to_path_buf()), days, project_norm)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -477,6 +488,46 @@ mod tests {
             r#"{{"type":"message","id":"m","timestamp":"{ts}","message":{{"role":"assistant","content":[{{"type":"text","text":"hi"}}],"provider":"{provider}","model":"{model}","usage":{{"input":{input},"output":{output},"cacheRead":0,"cacheWrite":0,"totalTokens":{},"cost":{{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":{cost}}}}},"stopReason":"stop"}}}}"#,
             input + output
         )
+    }
+
+    /// 官方 Pi 1.8 UsageEntry；provider/model 为 None 时模拟旧式无归因行。
+    fn usage_entry(
+        ts: &str,
+        kind: &str,
+        provider: Option<&str>,
+        model: Option<&str>,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cost: f64,
+    ) -> String {
+        let mut entry = serde_json::json!({
+            "type": "usage",
+            "id": "u",
+            "timestamp": ts,
+            "kind": kind,
+            "usage": {
+                "input": input,
+                "output": output,
+                "cacheRead": cache_read,
+                "cacheWrite": 0,
+                "totalTokens": input + output + cache_read,
+                "cost": {
+                    "input": 0,
+                    "output": 0,
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "total": cost,
+                },
+            },
+        });
+        if let Some(provider) = provider {
+            entry["provider"] = provider.into();
+        }
+        if let Some(model) = model {
+            entry["model"] = model.into();
+        }
+        entry.to_string()
     }
 
     #[test]
@@ -504,12 +555,62 @@ mod tests {
         let total: u64 = usage.days.values().map(|d| d.totals.total_tokens).sum();
         let cost: f64 = usage.days.values().map(|d| d.totals.cost).sum();
         let messages: u32 = usage.days.values().map(|d| d.totals.messages).sum();
-        assert_eq!(messages, 4); // user 消息与坏行不计
+        assert_eq!(messages, 3); // 仅 assistant 消息计数；user、独立 usage 与坏行不计
         assert_eq!(total, (100 + 50) + (200 + 80) + 15 + (30 + 20));
         assert!((cost - (0.5 + 1.25 + 0.05 + 0.1)).abs() < 1e-9);
         // 按模型归因：独立 usage 条目无模型，其余按 provider/model 聚合。
         let m1 = usage.days.values().map(|d| d.models.get(&("p".into(), "m1".into())).map(|e| e.0).unwrap_or(0)).sum::<u64>();
         assert_eq!(m1, (100 + 50) + (30 + 20));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pi_1_8_usage_entries_attribute_models_and_count_once() {
+        let dir = std::env::temp_dir().join(format!("pix-usage-{}", uuid::Uuid::new_v4()));
+        write_session(
+            &dir,
+            "usage.jsonl",
+            &[
+                r#"{"type":"session","version":3,"id":"s","timestamp":"2026-10-25T08:00:00.000Z","cwd":"C:\\code\\demo"}"#.into(),
+                message_entry("2026-10-25T09:00:00.000Z", "p", "m1", 100, 50, 0.5),
+                usage_entry("2026-10-25T10:00:00.000Z", "cache_warm", Some("p"), Some("m3"), 0, 0, 50_000, 0.015),
+                usage_entry("2026-10-25T11:00:00.000Z", "subagent", Some("q"), Some("m2"), 20, 5, 0, 0.02),
+                usage_entry("2026-10-25T12:00:00.000Z", "legacy", None, None, 10, 5, 0, 0.05),
+                message_entry("2026-10-25T13:00:00.000Z", "p", "m1", 30, 20, 0.1),
+            ],
+        );
+        let summary = scan(&dir, 0, None).unwrap();
+        // usage 条目只贡献 token/cost，且每条只计一次；助手消息数仍只数 message。
+        assert_eq!(summary.totals.total_tokens, 50_240);
+        assert!((summary.totals.cost - 0.685).abs() < 1e-9);
+        assert_eq!(summary.totals.messages, 2);
+        assert_eq!(summary.sessions_scanned, 1);
+        assert_eq!(summary.by_model.len(), 3);
+        let model = |provider: &str, model: &str| {
+            summary
+                .by_model
+                .iter()
+                .find(|row| row.provider == provider && row.model == model)
+                .unwrap()
+        };
+        // 1.8 usage 条目按顶层 provider/model 归因，并与同模型 assistant 消息合并。
+        let m1 = model("p", "m1");
+        assert_eq!(m1.totals.total_tokens, 200);
+        assert!((m1.totals.cost - 0.6).abs() < 1e-9);
+        assert_eq!(m1.totals.messages, 2);
+        let m3 = model("p", "m3");
+        assert_eq!(m3.totals.total_tokens, 50_000);
+        assert!((m3.totals.cost - 0.015).abs() < 1e-9);
+        assert_eq!(m3.totals.messages, 0);
+        let m2 = model("q", "m2");
+        assert_eq!(m2.totals.total_tokens, 25);
+        assert!((m2.totals.cost - 0.02).abs() < 1e-9);
+        assert_eq!(m2.totals.messages, 0);
+        // 无归因旧行仍计入全局总量，但不进入按模型视图；模型合计 + 旧行 = 全局。
+        let attributed_tokens: u64 = summary.by_model.iter().map(|row| row.totals.total_tokens).sum();
+        let attributed_cost: f64 = summary.by_model.iter().map(|row| row.totals.cost).sum();
+        assert_eq!(summary.totals.total_tokens, attributed_tokens + 15);
+        assert!((summary.totals.cost - (attributed_cost + 0.05)).abs() < 1e-9);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

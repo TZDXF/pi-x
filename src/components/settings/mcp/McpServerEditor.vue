@@ -16,14 +16,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import {
@@ -32,6 +25,7 @@ import {
   mcpFormError,
   mcpFormFromDef,
   mcpServerNameValid,
+  MCP_PROTOCOLS,
   parseMcpEntryJson,
   type McpServerForm,
 } from "@/lib/mcpConfig"
@@ -83,7 +77,7 @@ const envRows = ref<McpRow[]>([])
 const headerRows = ref<McpRow[]>([])
 
 function rowsFromArgs(args: string[]): McpRow[] {
-  return args.map((value) => ({ id: nextMcpRowId(), key: "", value }))
+  return args.map(value => ({ id: nextMcpRowId(), key: "", value }))
 }
 
 function rowsFromMap(map: Record<string, string>): McpRow[] {
@@ -91,7 +85,7 @@ function rowsFromMap(map: Record<string, string>): McpRow[] {
 }
 
 function argsFromRows(rows: McpRow[]): string[] {
-  return rows.map((row) => row.value.trim()).filter(Boolean)
+  return rows.map(row => row.value.trim()).filter(Boolean)
 }
 
 /** Empty keys are dropped, duplicate keys: last row wins. */
@@ -141,10 +135,7 @@ function currentForm(): McpServerForm {
  *  (keeps JSON mode blank so pasting does not merge into a stale skeleton). */
 function serializeDefinition(): string {
   const def = applyMcpForm(baseDef.value, currentForm())
-  const hasContent =
-    form.value.transport === "stdio"
-      ? !!def.command
-      : typeof def.url === "string" && !!def.url.trim()
+  const hasContent = form.value.transport === "stdio" ? !!def.command : typeof def.url === "string" && !!def.url.trim()
   return hasContent ? JSON.stringify(def, null, 2) : ""
 }
 
@@ -259,16 +250,12 @@ function submit() {
           <label class="text-xs text-muted-foreground">{{ t("mcpConfig.editor.modeLabel") }}</label>
           <div class="flex rounded-md border p-0.5">
             <button
-              v-for="item in (['form', 'json'] as const)"
+              v-for="item in ['form', 'json'] as const"
               :key="item"
               type="button"
               :aria-pressed="mode === item"
               class="rounded-sm px-2 py-0.5 text-xs transition-colors"
-              :class="
-                mode === item
-                  ? 'bg-accent text-foreground'
-                  : 'text-muted-foreground hover:text-foreground'
-              "
+              :class="mode === item ? 'bg-accent text-foreground' : 'text-muted-foreground hover:text-foreground'"
               @click="switchMode(item)"
             >
               {{ t(`mcpConfig.editor.mode.${item}`) }}
@@ -287,7 +274,7 @@ function submit() {
               </SelectTrigger>
               <SelectContent>
                 <SelectGroup>
-                  <SelectItem v-for="kind in (['stdio', 'http'] as const)" :key="kind" :value="kind">
+                  <SelectItem v-for="kind in ['stdio', 'http'] as const" :key="kind" :value="kind">
                     {{ t(`mcpConfig.editor.transports.${kind}`) }}
                   </SelectItem>
                 </SelectGroup>
@@ -295,6 +282,27 @@ function submit() {
             </Select>
             <p class="text-[11px] text-muted-foreground">
               {{ t(`mcpConfig.editor.transportHint.${form.transport}`) }}
+            </p>
+          </div>
+
+          <div class="flex flex-col gap-1">
+            <label class="text-xs text-muted-foreground" for="mcp-server-protocol">{{
+              t("mcpConfig.editor.protocolLabel")
+            }}</label>
+            <Select v-model="form.protocol">
+              <SelectTrigger id="mcp-server-protocol" class="h-8 w-full text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  <SelectItem v-for="protocol in MCP_PROTOCOLS" :key="protocol" :value="protocol">
+                    {{ t(`mcpConfig.editor.protocols.${protocol}`) }}
+                  </SelectItem>
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+            <p class="text-[11px] text-muted-foreground">
+              {{ t("mcpConfig.editor.protocolHint") }}
             </p>
           </div>
 
