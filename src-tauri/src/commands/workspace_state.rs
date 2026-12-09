@@ -440,6 +440,25 @@ pub fn known_session_files() -> Vec<std::path::PathBuf> {
         })
         .unwrap_or_default()
 }
+
+pub(crate) fn known_local_projects() -> Vec<std::path::PathBuf> {
+    let state = workspace_state_get().unwrap_or_default();
+    let config: serde_json::Value =
+        std::fs::read_to_string(crate::data_dir::root().join("config.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+    let projectless = crate::data_dir::resolve_projectless_dir(config["projectlessDir"].as_str());
+    state
+        .projects
+        .into_iter()
+        .chain(state.project_groups.into_values().flat_map(|group| group.folders))
+        .map(std::path::PathBuf::from)
+        .chain(std::iter::once(projectless))
+        .filter(|project| project.is_absolute() && project.is_dir())
+        .collect()
+}
+
 #[tauri::command]
 pub fn workspace_state_update(
     app: AppHandle,

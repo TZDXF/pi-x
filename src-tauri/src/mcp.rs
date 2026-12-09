@@ -48,8 +48,9 @@ pub async fn mcp_status(app: tauri::AppHandle, project: Option<String>) -> Resul
 }
 
 /// Connection check for one server in a mcp.json scope. Returns ok, latency
-/// and (on failure) an error message; the handshake is a real MCP
-/// `initialize`, so a passing check means pi can talk to the server.
+/// and (on failure) an error message; the handshake follows Pi 1.8's protocol
+/// mode (legacy `initialize` with stateless fallback, or forced
+/// `2026-07-28`), so a passing check means pi can talk to the server.
 #[tauri::command]
 pub async fn mcp_check(
     scope: String,

@@ -1,7 +1,18 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, provide, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { ArrowLeft, Code, ExternalLink, Eye, FileX, Plus, Trash2, WrapText } from "@lucide/vue"
+import {
+  ArrowLeft,
+  Code,
+  ExternalLink,
+  Eye,
+  FileX,
+  MessageSquareQuote,
+  Plus,
+  Table2,
+  Trash2,
+  WrapText,
+} from "@lucide/vue"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { invokeProjectFile } from "@/api/client/projectFiles"
@@ -10,23 +21,29 @@ import { isDesktop } from "@/api/transport"
 import { openFileInEditor } from "@/lib/openWith"
 import { formatCodedError } from "@/lib/backendError"
 import { usePointerDrag } from "@/composables/usePointerDrag"
-import { isMarkdownExt } from "@/lib/fileKind"
+import { isCsvTableExt, isMarkdownExt } from "@/lib/fileKind"
 import { baseName, samePath } from "@/lib/paths"
 import type { FilePreview } from "@/lib/projectFiles"
 import { highlightFileLines } from "@/lib/filePreviewCode"
 import { MAX_SELECTED_TEXT_LENGTH, selectionLineRange, type CodeCommentRange } from "@/lib/codeComments"
 import ConversationSelectionMenu from "@/components/chat/ConversationSelectionMenu.vue"
 import { CONVERSATION_SELECTION_MAX_TEXT_LENGTH } from "@/lib/conversationSelections"
-import type { AuxAskPayload } from "@/lib/auxSelection"
+import type { AuxAskPayload, AuxAskTarget } from "@/lib/auxSelection"
 import { askAuxSelection } from "@/lib/auxAsk"
 import { activeRuntimeId } from "@/stores/conversations"
-import { useCodeCommentsStore } from "@/stores/codeComments"
+import { auxDeliverableFor } from "@/stores/auxChat"
+import { useCodeCommentsStore, type PendingCodeComment } from "@/stores/codeComments"
 import { useUiStore } from "@/stores/conversations"
 import { Markdown } from "vue-stream-markdown"
 import ImageViewer from "@/components/ImageViewer.vue"
 import { markdownLinkOptions } from "@/lib/linkOptions"
+import { markdownParserOptions } from "@/lib/markdownAutoLink"
+import { markdownCodeWrapControls } from "@/lib/markdownCodeWrap"
 import { splitMarkdownFrontmatter } from "@/lib/markdownPreview"
+import { markdownImageContextKey, previewImageUrl } from "@/lib/markdownImages"
 import MarkdownFrontmatter from "@/components/MarkdownFrontmatter.vue"
+import CsvTablePreview from "@/components/CsvTablePreview.vue"
+import MarkdownImage from "@/components/MarkdownImage.vue"
 import "vue-stream-markdown/index.css"
 
 /**
@@ -48,6 +65,11 @@ const props = withDefaults(
     /** Store key for pending code comments; defaults to project. When set and
      *  different, comments carry `root` so the prompt can address the file. */
     commentProject?: string
+    /**
+     * 会话根（回跳预览传入）：`commentProject` 缺省时只看它判断文件是否在会话根之外，
+     * 保证从回跳预览再次划词仍能保留来源根。不影响待发送 chip 的展示（那由
+     * `commentProject` 决定，aux 无 composer 接收方时不应出现在场 chip）。 */
+    selectionProject?: string
     /** Bumped by the file tree when the file changed on disk; reloads the content. */
     revision?: number
     /**
@@ -58,7 +80,7 @@ const props = withDefaults(
   }>(),
   { closable: true, revision: 0 },
 )
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: []; "insert-code-comment": [comment: PendingCodeComment] }>()
 const { t } = useI18n()
 
 const preview = ref<FilePreview | null>(null)
@@ -74,9 +96,12 @@ const htmlLines = ref<string[] | null>(null)
 let seq = 0
 const mdRendered = ref(true)
 const svgRendered = ref(true)
+const csvRendered = ref(true)
 const wrap = ref(true)
 
 const isMarkdown = computed(() => isMarkdownExt(props.path))
+/** CSV/TSV：默认表格视图，可切回源码（表格分页由 CsvTablePreview 自行读取） */
+const isCsv = computed(() => isCsvTableExt(props.path))
 const isSvg = computed(() => baseName(props.path).toLowerCase().endsWith(".svg"))
 const text = computed(() => (preview.value?.kind === "text" ? (preview.value.text ?? "") : ""))
 const markdownContent = computed(() => splitMarkdownFrontmatter(text.value))
@@ -93,9 +118,47 @@ const imageSrc = computed(() => {
 })
 const showRenderedMarkdown = computed(() => preview.value?.kind === "text" && isMarkdown.value && mdRendered.value)
 const showCode = computed(() => preview.value?.kind === "text" && !showRenderedMarkdown.value && !imageSrc.value)
+/**
+ * 表格视图。项目模式下不预读文件：512 KB 文本上限对大表毫无意义，整份读回
+ * 也会把 IPC 打爆；交给子组件按页取。`readFile` 覆盖只给有界文本时（资源/
+ * 批注预览），把已读回的文本交给子组件本地解析，避免多一条读取通道。
+ */
+const showCsvTable = computed(() => isCsv.value && csvRendered.value)
+const csvText = computed(() => (props.readFile ? text.value : undefined))
+
+// ---- Markdown 图片（TZD-132）----
+// 渲染器默认的 URL 硬校验会拦掉 `assets/a.png` 这类相对地址，webview 也读不到
+// 项目目录里的文件；因此接管 `img`：相对地址按本文件目录解析成项目内路径，
+// 再走 `read_file_preview` 读成 data URL（远端 SSH 项目同样适用）。
+const markdownComponents = { img: MarkdownImage }
+/** 同一张图在一次预览会话内只读一次；文件或路径切换时整表作废。 */
+const markdownImageCache = new Map<string, Promise<string | null>>()
+function loadMarkdownImage(path: string): Promise<string | null> {
+  const cached = markdownImageCache.get(path)
+  if (cached) return cached
+  const pending = (async () => {
+    try {
+      const result = props.readFile
+        ? await props.readFile(path)
+        : await invokeProjectFile<FilePreview>("read_file_preview", props.project, path)
+      return previewImageUrl(result, path)
+    } catch {
+      return null
+    }
+  })()
+  markdownImageCache.set(path, pending)
+  return pending
+}
+provide(markdownImageContextKey, {
+  get docPath() {
+    return props.path
+  },
+  load: loadMarkdownImage,
+})
 
 async function load(resetView = true) {
   const current = ++seq
+  markdownImageCache.clear()
   loading.value = true
   errorCause.value = null
   openError.value = null
@@ -105,6 +168,13 @@ async function load(resetView = true) {
     // dev 的行号定位要求 Markdown/SVG 直接进源码视图；磁盘变更刷新则保留用户当前视图。
     mdRendered.value = !props.lineRange
     svgRendered.value = !props.lineRange
+    csvRendered.value = !props.lineRange
+  }
+  // 项目模式的表格视图由 CsvTablePreview 分页读取，这里既不需要也不该把
+  // 整份 CSV 读成一个 512 KB 的文本。
+  if (showCsvTable.value && !props.readFile) {
+    loading.value = false
+    return
   }
   try {
     const result = props.readFile
@@ -132,6 +202,13 @@ watch(
   () => props.revision,
   () => void load(false),
 )
+/**
+ * 表格视图不走 `load()` 的预读，因此从表格切回源码时需要在这里补读一次；
+ * 切回表格则无需任何读取（子组件自己分页）。
+ */
+watch(csvRendered, rendered => {
+  if (!rendered && !props.readFile && preview.value == null) void load(false)
+})
 
 const opening = ref(false)
 async function openInEditor() {
@@ -167,13 +244,19 @@ watch(
 // payload 带 path + 行区间；渲染态 Markdown 没有 [data-line]，只带 path（不猜行号）。
 const markdownRoot = ref<HTMLElement | null>(null)
 const menuRoot = computed<HTMLElement | null>(() => (showCode.value ? codeRoot.value : markdownRoot.value))
-async function onAuxAsk(payload: AuxAskPayload) {
+const auxTargets = computed(() => {
+  const parentRuntimeId = props.auxParentRuntimeId ?? activeRuntimeId.value
+  // 只列可打开的实例：等槽位的实例（`tabId === null`）没有面板，不能当目标（TZD-131）。
+  return parentRuntimeId ? auxDeliverableFor(parentRuntimeId) : []
+})
+async function onAuxAsk(payload: AuxAskPayload, target?: AuxAskTarget) {
   const parentRuntimeId = props.auxParentRuntimeId ?? activeRuntimeId.value
   if (!parentRuntimeId) return
   // 投递路由（复用激活实例 / 新建）与失败文案都在 `lib/auxAsk.ts`：这里只转事件。
   await askAuxSelection({
     parentRuntimeId,
     payload,
+    target,
     t,
     toast: (message, kind) => ui.pushToast(message, kind),
   })
@@ -189,9 +272,18 @@ const commentProject = computed(() => props.commentProject ?? props.project)
 const commentRoot = computed(() =>
   props.commentProject && !samePath(props.commentProject, props.project) ? props.project : undefined,
 )
+/**
+ * 划词引用的来源根：优先沿用批注归属算出的跨目录根；回跳预览没有 `commentProject`
+ * （aux 不消费项目级批注）时改用会话根，否则再次划词会退化成相对路径、回到会话主目录。
+ */
+const selectionRoot = computed(() => {
+  if (commentRoot.value) return commentRoot.value
+  const session = props.selectionProject
+  return session && !samePath(session, props.project) ? props.project : undefined
+})
 /** 当前文件已确认、待发送的批注：预览侧的内联卡片直接从共享 store 派生。 */
 const pendingComments = computed(() =>
-  codeComments.project === commentProject.value
+  props.commentProject !== undefined && codeComments.project === commentProject.value
     ? codeComments.comments.filter(c => c.path === props.path && (c.root ?? props.project) === props.project)
     : [],
 )
@@ -298,6 +390,10 @@ function confirmComment() {
   }
   closeComment()
 }
+function insertCommentIntoComposer(comment: PendingCodeComment) {
+  // 由实际持有 composer 的 ChatView 写入并消费 chip；无接收方时保留批注。
+  emit("insert-code-comment", comment)
+}
 function removeComment(id: string) {
   codeComments.remove(id)
 }
@@ -346,6 +442,17 @@ onBeforeUnmount(() => {
         ><Eye v-if="mdRendered" /><Code v-else
       /></Button>
       <Button
+        v-if="isCsv"
+        variant="ghost"
+        size="icon-xs"
+        data-csv-toggle
+        :aria-pressed="csvRendered"
+        :title="t(csvRendered ? 'projectFiles.source' : 'projectFiles.table')"
+        :aria-label="t(csvRendered ? 'projectFiles.source' : 'projectFiles.table')"
+        @click="csvRendered = !csvRendered"
+        ><Table2 v-if="csvRendered" /><Code v-else
+      /></Button>
+      <Button
         v-if="isSvg && preview?.kind === 'text' && !preview.truncated"
         variant="ghost"
         size="icon-xs"
@@ -389,7 +496,16 @@ onBeforeUnmount(() => {
     </p>
     <!-- isolate：内容区的 z-index（如行号栏 z-10）限制在本子树内，避免压过右侧栏的拖拽手柄（z-2） -->
     <div class="isolate flex min-h-0 flex-1 flex-col overflow-hidden">
-      <p v-if="loading" class="p-3 text-xs text-muted-foreground">{{ t("completion.loading") }}</p>
+      <!-- 表格视图：项目模式下不预读文件（512 KB 上限对大表没有意义，整份读回也会
+           压垮 IPC），由子组件按页流式读取；有 readFile 覆盖时走预览内的文本解析。 -->
+      <CsvTablePreview
+        v-if="showCsvTable && !readFile"
+        :project="project"
+        :path="path"
+        :revision="revision"
+        class="min-h-0 flex-1"
+      />
+      <p v-else-if="loading" class="p-3 text-xs text-muted-foreground">{{ t("completion.loading") }}</p>
       <template v-else-if="preview">
         <div
           v-if="preview.kind === 'binary'"
@@ -398,6 +514,15 @@ onBeforeUnmount(() => {
           <FileX class="size-6" />
           <p class="text-xs">{{ t("projectFiles.binary") }}</p>
         </div>
+        <!-- CSV/TSV 表格：虚拟滚动 + 分页读取，与图片一样自管滚动与错误态 -->
+        <CsvTablePreview
+          v-else-if="showCsvTable"
+          :project="project"
+          :path="path"
+          :text="csvText"
+          :revision="revision"
+          class="min-h-0 flex-1"
+        />
         <!-- 图片/查看器内部自管缩放平移与加载失败态 -->
         <ImageViewer v-else-if="imageSrc" :src="imageSrc" :alt="path" :svg="isSvg" class="min-h-0 flex-1" />
         <div
@@ -411,7 +536,10 @@ onBeforeUnmount(() => {
             :content="markdownContent.body"
             mode="static"
             :enable-animate="false"
+            :components="markdownComponents"
             :link-options="markdownLinkOptions"
+            :parser-options="markdownParserOptions"
+            :controls="markdownCodeWrapControls"
             class="text-sm"
           />
           <slot name="after-content" />
@@ -476,7 +604,16 @@ onBeforeUnmount(() => {
                   {{ commentRangeLabel(comment.startLine, comment.endLine) }}
                 </p>
                 <p class="text-xs leading-relaxed break-words whitespace-pre-wrap">{{ comment.comment }}</p>
-                <div class="mt-1.5 flex justify-end">
+                <div class="mt-1.5 flex justify-end gap-1">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    class="h-6 px-1.5 text-xs text-muted-foreground"
+                    :title="t('projectFiles.annotateInsert')"
+                    :aria-label="t('projectFiles.annotateInsert')"
+                    @click="insertCommentIntoComposer(comment)"
+                    ><MessageSquareQuote class="size-3.5" />{{ t("projectFiles.annotateInsert") }}</Button
+                  >
                   <Button
                     variant="ghost"
                     size="sm"
@@ -526,7 +663,9 @@ onBeforeUnmount(() => {
     mode="code"
     :root="menuRoot"
     :path="path"
+    :source-root="selectionRoot"
     :max-text-length="CONVERSATION_SELECTION_MAX_TEXT_LENGTH"
+    :aux-targets="auxTargets"
     @aux-ask="onAuxAsk"
   />
 </template>

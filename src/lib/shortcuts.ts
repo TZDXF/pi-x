@@ -30,7 +30,17 @@ export const SHORTCUT_ACTION_DEFS = {
   "app.archives": { scope: "global", labelKey: "shortcuts.actions.archives", default: "ctrl+shift+h" },
   "app.prevSession": { scope: "global", labelKey: "shortcuts.actions.prevSession", default: "alt+arrowup" },
   "app.nextSession": { scope: "global", labelKey: "shortcuts.actions.nextSession", default: "alt+arrowdown" },
-  "chat.stop": { scope: "chat", labelKey: "shortcuts.actions.stop", default: "escape" },
+  // 整体界面缩放（TZD-168）。这三项由 `lib/uiZoom.ts` 在窗口级处理器里先行派发
+  // （缩放要在设置页 / 欢迎页 / 弹窗打开时也生效，中央派发器在那几种情况下被抑制），
+  // 但仍登记在这里，设置页因此能看到、能改、能做冲突检测。
+  // 键位一律写 `=`：`+` 会破坏 combo 的 `+` 分段；物理键 `+` 由 uiZoomKeys 归一。
+  "app.zoomIn": { scope: "global", labelKey: "shortcuts.actions.zoomIn", default: "ctrl+=" },
+  "app.zoomOut": { scope: "global", labelKey: "shortcuts.actions.zoomOut", default: "ctrl+-" },
+  "app.zoomReset": { scope: "global", labelKey: "shortcuts.actions.zoomReset", default: "ctrl+0" },
+  // Intentionally unbound by default: Esc must never stop a run (TZD-134). Calling
+  // <StopButton> and the RPC entries stay the primary ways out; a user who wants a
+  // key records one in settings, and that saved binding keeps working.
+  "chat.stop": { scope: "chat", labelKey: "shortcuts.actions.stop", default: "" },
   "chat.forkLast": { scope: "chat", labelKey: "shortcuts.actions.forkLast", default: "ctrl+shift+f" },
   "chat.copyLastAnswer": { scope: "chat", labelKey: "shortcuts.actions.copyLastAnswer", default: "ctrl+shift+c" },
   "chat.scrollTop": { scope: "chat", labelKey: "shortcuts.actions.scrollTop", default: "ctrl+home" },
@@ -75,6 +85,18 @@ function isShortcutActionId(value: string): value is ShortcutActionId {
   return Object.prototype.hasOwnProperty.call(SHORTCUT_ACTION_DEFS, value)
 }
 
+/**
+ * 读取端的旧绑定兼容。
+ *
+ * combo 以 `+` 分段，所以 `Shift+=` 过去可能被存成尾接 `++` 的 `ctrl+shift++`。现在
+ * `comboFromEvent` 把 `+` 归一成 `=`（那颗物理键不带 Shift 时就是 `=`），若不在读取时
+ * 折成同形值，这类旧存储 / 手改绑定会静默失效（设置页还会显示一个空 KeyHint）。
+ * 归一**只在内存里**做，不回写磁盘。
+ */
+function normalizeStoredCombo(combo: string): string {
+  return combo.endsWith("++") ? `${combo.slice(0, -1)}=` : combo
+}
+
 function loadOverrides(raw: string | null): Partial<Record<ShortcutActionId, string>> {
   try {
     if (!raw) return {}
@@ -82,7 +104,10 @@ function loadOverrides(raw: string | null): Partial<Record<ShortcutActionId, str
     if (typeof parsed !== "object" || parsed === null) return {}
     const overrides: Partial<Record<ShortcutActionId, string>> = {}
     for (const [id, combo] of Object.entries(parsed as Record<string, unknown>)) {
-      if (isShortcutActionId(id) && typeof combo === "string" && combo) overrides[id] = combo
+      if (!isShortcutActionId(id) || typeof combo !== "string" || !combo) continue
+      const normalized = normalizeStoredCombo(combo)
+      if (isBlockedStopBinding(id, normalized)) continue
+      overrides[id] = normalized
     }
     return overrides
   } catch {
@@ -103,21 +128,31 @@ const preference = createConfigPreference<Partial<Record<ShortcutActionId, strin
 })
 const overrides = preference.value
 
-/** The combo currently bound to an action (override or default). */
+/** The combo currently bound to an action (override or default); "" means unbound. */
 export function shortcutCombo(id: ShortcutActionId): string {
-  return overrides.value[id] ?? SHORTCUT_ACTION_DEFS[id].default
+  const combo = overrides.value[id] ?? SHORTCUT_ACTION_DEFS[id].default
+  return isBlockedStopBinding(id, combo) ? "" : combo
+}
+
+/** Esc must never stop a run, even through a hand-edited or legacy stored binding. */
+function isBlockedStopBinding(id: ShortcutActionId, combo: string): boolean {
+  return id === "chat.stop" && combo === "escape"
 }
 
 export function isShortcutModified(id: ShortcutActionId): boolean {
   const combo = overrides.value[id]
-  return !!combo && combo !== SHORTCUT_ACTION_DEFS[id].default
+  if (!combo) return false
+  // 比的是归一后的值：`ctrl++` 这种畸形存储归一后可能恰好等于默认，不该多出一个「重置」按钮。
+  return normalizeStoredCombo(combo) !== SHORTCUT_ACTION_DEFS[id].default
 }
 
 /** Bind a new combo, or pass null to fall back to the default. */
 export function setShortcutOverride(id: ShortcutActionId, combo: string | null) {
   const next = { ...overrides.value }
-  if (!combo || combo === SHORTCUT_ACTION_DEFS[id].default) delete next[id]
-  else next[id] = combo
+  const normalized = combo ? normalizeStoredCombo(combo) : ""
+  if (!normalized || isBlockedStopBinding(id, normalized) || normalized === SHORTCUT_ACTION_DEFS[id].default)
+    delete next[id]
+  else next[id] = normalized
   return preference.set(next)
 }
 
@@ -127,11 +162,39 @@ export function resetAllShortcuts() {
 
 /** The action currently bound to a combo, ignoring `excludeId`. */
 export function resolveShortcut(combo: string, excludeId?: ShortcutActionId): ShortcutActionId | null {
+  if (!combo) return null
   for (const id of SHORTCUT_ACTION_IDS) {
     if (id === excludeId) continue
+    // Unbound actions (e.g. the default `chat.stop`) match nothing.
     if (shortcutCombo(id) === combo) return id
   }
   return null
+}
+
+/** 界面缩放的三项：只有它们认 `ctrl+=` / `ctrl+shift+=` 的 Shift 变体。 */
+export const ZOOM_ACTION_IDS = ["app.zoomIn", "app.zoomOut", "app.zoomReset"] as const
+
+export function isZoomActionId(id: ShortcutActionId): boolean {
+  return (ZOOM_ACTION_IDS as readonly ShortcutActionId[]).includes(id)
+}
+
+/**
+ * 缩放专属的冲突面归一。
+ *
+ * `Shift+=` 与 `=` 是同一颗物理键（Shift 按下时 `event.key` 是 `+`，`comboFromEvent`
+ * 把它记成 `=`），而界面缩放同时认 `ctrl+=` 与 `ctrl+shift+=`（见 `lib/uiZoomKeys.ts`
+ * 的 Shift 变体）。
+ *
+ * 这个折叠**只对缩放三项生效**：它们确实同一冲突面。非缩放动作保持精确语义 ——
+ * 缩放让出该家族后，`ctrl+=` 与 `ctrl+shift+=` 两个不同动作在运行时是真能共存的，
+ * 不能因为粗粒度折叠把合法组合拒掉。
+ */
+function zoomConflictKey(combo: string): string {
+  if (!combo) return ""
+  const parts = combo.split("+")
+  const key = parts.pop() ?? ""
+  if (key !== "=") return [...parts, key].join("+")
+  return [...parts.filter(modifier => modifier !== "shift"), key].join("+")
 }
 
 /** Conflict lookup for the settings page; locked keys occupy their combo too. */
@@ -139,9 +202,18 @@ export function findShortcutConflict(
   combo: string,
   excludeId?: ShortcutActionId,
 ): ShortcutActionId | LockedShortcutId | null {
-  const action = resolveShortcut(combo, excludeId)
-  if (action) return action
-  return LOCKED_SHORTCUTS.find(entry => entry.default === combo)?.id ?? null
+  if (!combo) return null
+  // 派发层仍只认精确 combo（缩放的 Shift 变体由 `lib/uiZoom.ts` 自己处理），这里只做
+  // 「这一颗键会不会永远打不出来」的检查：缩放按折叠后的冲突面比较，其它动作精确比较。
+  const zoomTarget = zoomConflictKey(combo)
+  for (const id of SHORTCUT_ACTION_IDS) {
+    if (id === excludeId) continue
+    const bound = shortcutCombo(id)
+    if (!bound) continue
+    if (isZoomActionId(id) ? zoomConflictKey(bound) === zoomTarget : bound === combo) return id
+  }
+  const locked = LOCKED_SHORTCUTS.find(entry => entry.default === combo)
+  return locked?.id ?? null
 }
 
 const KEY_DISPLAY: Record<string, string> = {
@@ -174,6 +246,9 @@ export function formatComboParts(combo: string): string[] {
 
 function normalizeEventKey(key: string): string {
   if (typeof key !== "string") return ""
+  // `+`（Shift+= / 小键盘加号）按 `=` 记：combo 以 `+` 分段，键位里写 `+` 会导致
+  // 分不出哪一段是键、`formatComboParts` 也会出现空片段。见 `lib/uiZoomKeys.ts`。
+  if (key === "+") return "="
   return key === " " ? "space" : key.toLowerCase()
 }
 
@@ -248,9 +323,10 @@ export function dispatchShortcut(event: KeyboardEvent): boolean {
   if (!id) return false
   const editable = isEditableTarget(event.target)
   // Editor-scope actions only fire while typing; bare keys never hijack text
-  // input (Escape stays available so generation can always be stopped).
+  // input, so a user-recorded stop key only fires outside the composer (Esc
+  // has no default binding at all: TZD-134).
   if (SHORTCUT_ACTION_DEFS[id].scope === "editor" && !editable) return false
-  if (editable && !comboHasModifier(combo) && combo !== "escape") return false
+  if (editable && !comboHasModifier(combo)) return false
   const handler = handlers.get(id)
   if (!handler) return false
   event.preventDefault()

@@ -758,7 +758,6 @@ mod tests {
             .arg("--version")
             .env_remove("PI_PACKAGE_DIR")
             .env("PI_OFFLINE", "1")
-            .env("PI_TELEMETRY", "off")
             .output()
             .unwrap();
         assert!(

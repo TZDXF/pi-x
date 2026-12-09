@@ -100,7 +100,9 @@ pnpm run bench:rust -- --target-dir ../bench-out --skip-cold   # 只读复用已
 
 ## 平台支持
 
-PiX 主要在 Windows 上开发与验证；macOS 和 Linux 理论可用，尚未系统测试。推送和 PR 由 GitHub Actions 执行 lint、类型检查、前端构建、单元测试、E2E 测试与 Rust 检查。
+PiX 主要在 Windows 上开发与验证；macOS 和 Linux 理论可用，尚未系统测试。macOS 上的检查范围与本地等效命令见 [macos-testing.md](macos-testing.md)，分发与签名流程见 [macos-distribution.md](macos-distribution.md)。
+
+推送和 PR 由 GitHub Actions 执行 lint、类型检查、前端构建、单元测试、E2E 测试与 Rust 检查；其中 macOS job 在 GitHub 托管的 `macos-latest` runner 上跑前端构建与默认 feature 的 Rust 检查与测试。
 
 ## 发布
 

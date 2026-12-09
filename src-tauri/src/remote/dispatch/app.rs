@@ -25,14 +25,11 @@ pub(super) async fn handle(
                 crate::commands::app_config_save(app.clone(), cfg)?;
                 Ok(Value::Null)
             }
-            "app_preference_set" => {
-                crate::commands::app_preference_set(
-                    app.clone(),
-                    text(a, "key")?,
-                    text(a, "value")?,
-                )?;
-                Ok(Value::Null)
-            }
+            "app_preference_set" => to_json(crate::commands::app_preference_set(
+                app.clone(),
+                text(a, "key")?,
+                text(a, "value")?,
+            )?),
             "projectless_dir_resolve" => Ok(to_json(crate::commands::projectless_dir_resolve(
                 app.clone(),
             )?)?),
@@ -99,6 +96,15 @@ pub(super) async fn handle(
                 crate::commands::read_file_preview(
                     text(a, "project")?,
                     text(a, "path")?,
+                    a["sshConnectionId"].as_str().map(str::to_owned),
+                ).await?,
+            )?),
+            "read_csv_page" => Ok(to_json(
+                crate::commands::read_csv_page(
+                    text(a, "project")?,
+                    text(a, "path")?,
+                    a["offset"].as_u64(),
+                    a["limit"].as_u64(),
                     a["sshConnectionId"].as_str().map(str::to_owned),
                 ).await?,
             )?),

@@ -24,8 +24,51 @@
     @apply font-sans;
   }
 }
+/* 标题栏高度只在这里定义：标题栏自身、App.vue 的顶部让位以及贴着标题栏下沿的
+   覆盖层（图片预览、任务搜索）都引用同一个变量，避免改一处漏一处。
+   macOS 用 ~28px 的紧凑标题栏配合原生红绿灯；Windows / Linux 与浏览器预览保持 36px。 */
+:root {
+  --titlebar-height: 36px;
+  /* macOS 上左上方留给系统红绿灯（AppKit 从 x=9 开始画三颗 14px 的按钮）。 */
+  --titlebar-lead: 0px;
+}
+/* data-platform 由 src/lib/platform.ts 在确认运行在 macOS 桌面端后写入。 */
+:root[data-platform="macos"] {
+  /* 界面缩放（TZD-168）下红绿灯要对得上：page zoom 只缩放 CSS px，AppKit 的原生
+     红绿灯不跟着变。若这里写死 28px / 76px，缩放后标题栏会线性变高（200% 时 56pt，
+     灯贴在栏最上沿）或变矮（50% 时 14pt，栏比灯还矮），lead 也会缩到 38pt，自绘按钮
+     直接压到绿灯上。按缩放因子反向折算后，渲染到屏幕的 device px 恒定：标题栏高度
+     与红绿灯始终对齐，lead 也始终够宽 —— 与 Safari / Chrome 的 page zoom 一致
+     （内容缩放，窗口 chrome 不动）。
+     `--ui-zoom-factor` 由 src/lib/uiZoom.ts 在首帧前写到根元素；缺失时用 1 兜底
+     （浏览器预览 / 远程端 / 首帧前的 100% 都是这个值，行为与未引入缩放时一致）。 */
+  --ui-zoom-factor: 1;
+  --titlebar-height: calc(28px / var(--ui-zoom-factor));
+  --titlebar-lead: calc(76px / var(--ui-zoom-factor));
+}
+
+/* 文档层滚动锁(预防性加固,与 repomeow 对齐)。窗口里所有滚动都由内层滚动容器
+   承接:弹窗、菜单、看板列、会话时间线自己声明 overflow/overscroll;
+   文档层一条都不该滚 ——
+   - 真实布局(desktop-shell 是 flex h-[100dvh] overflow-hidden)本来就撑不出
+     溢出:实测 dev server 与打包产物在 1000×400 / 1400×500 / 760×1000 / 1000×700
+     上 document.scrollingElement 可滚量恒 0x0,同构注入(CGEvent .pixel +
+     isContinuous=1 + field99 相位,真实 WKWebView)下 scrollTop 也恒 0;
+     所以这段锁在当前布局上不改变任何可观测行为,属预防性对齐,不是缺陷修复。
+   - 它真正挡的是「将来某个页面把文档撑出溢出」:此时注入的带 phase 连续滚动会
+     落到文档层,把整窗内容当刚体平移。
+   取舍(有意接受):万一某路由丢了高度约束、内容把文档撑高,故障形态会从「能滚到」
+   变成「静默裁掉、看不到也够不着」——这类溢出应在内层容器补高度/加滚动,
+   不要靠放开 html/body 的 overflow 解决。
+   RemoteEntry 的未登录页(main.min-h-[100dvh])随之下沉,自己变成滚动容器,
+   否则小窗口下会被裁掉。 */
 html,
-body,
+body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
 #app {
   height: 100%;
   margin: 0;

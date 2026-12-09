@@ -14,9 +14,7 @@ export interface McpJsonError {
   column?: number
 }
 
-export type McpJsonValidation =
-  | { ok: true; value: Record<string, unknown> }
-  | { ok: false; error: McpJsonError }
+export type McpJsonValidation = { ok: true; value: Record<string, unknown> } | { ok: false; error: McpJsonError }
 
 const POSITION_RE = /position (\d+)/
 
@@ -61,9 +59,19 @@ export function validateMcpJson(text: string): McpJsonValidation {
   return { ok: true, value: value as Record<string, unknown> }
 }
 
+/** Official schema for Pi 1.8's mcp.json, used by the fresh-file template. */
+export const MCP_SCHEMA_URL = "https://pi.dev/schemas/mcp.schema.json"
+
 /** Template offered when a mcp.json does not exist yet. */
 export function mcpConfigTemplate(): string {
-  return JSON.stringify({ mcpServers: {} }, null, 2)
+  return JSON.stringify(
+    {
+      $schema: MCP_SCHEMA_URL,
+      mcpServers: {},
+    },
+    null,
+    2,
+  )
 }
 
 /** Connection states pi reports for MCP servers (mcp/runtime.js). Unknown
@@ -93,15 +101,20 @@ export function mcpStateLabelKey(state: string): { key: string; raw?: string } {
 
 // ---- Structured server editing ----
 //
-// pi's mcp.json schema (pi 0.99): `mcpServers: { name: def }` where a def is
-// either stdio (`command`, optional `args`/`env`/`cwd`) or streamable HTTP
-// (`url`, optional `headers`; legacy `type: "sse"` is rejected by pi). Defs
-// also allow `type`, `enabled`, `timeout`, `exposure`, `toolExposure` and
+// pi 1.8's mcp.json schema: `mcpServers: { name: def }` where a def is either
+// stdio (`command`, optional `args`/`env`/`cwd`) or streamable HTTP (`url`,
+// optional `headers`; legacy `type: "sse"` is rejected by pi). Defs also allow
+// `type`, `protocol`, `enabled`, `timeout`, `exposure`, `toolExposure` and
 // `oauth` — everything the form does not model is preserved verbatim.
 
 /** Transports the structured editor models; pi also accepts `type:
  *  "streamable-http"`, normalized to "http" here. */
 export type McpTransport = "stdio" | "http"
+
+/** Protocol modes Pi 1.8 accepts. `auto` initializes first and only falls back
+ *  to the stateless 2026-07-28 revision when a server rejects `initialize`. */
+export const MCP_PROTOCOLS = ["auto", "2026-07-28"] as const
+export type McpProtocol = (typeof MCP_PROTOCOLS)[number]
 
 /** Server names pi accepts in mcp.json. */
 export const MCP_SERVER_NAME_RE = /^[A-Za-z0-9_-]+$/
@@ -151,6 +164,8 @@ export interface McpServerForm {
   cwd: string
   url: string
   headers: Record<string, string>
+  /** Pi's protocol mode; absent in mcp.json means auto. */
+  protocol: McpProtocol
   /** undefined = field absent in the def (pi treats missing as enabled). */
   enabled: boolean | undefined
 }
@@ -179,6 +194,7 @@ export function mcpFormFromDef(def: Record<string, unknown>): McpServerForm {
     cwd: typeof def.cwd === "string" ? def.cwd : "",
     url: typeof def.url === "string" ? def.url : "",
     headers: stringRecord(def.headers),
+    protocol: def.protocol === "2026-07-28" ? "2026-07-28" : "auto",
     enabled: typeof def.enabled === "boolean" ? def.enabled : undefined,
   }
 }
@@ -200,7 +216,7 @@ export function applyMcpForm(def: Record<string, unknown>, form: McpServerForm):
     delete next.url
     delete next.headers
     next.command = form.command.trim()
-    setOrDelete(next, "args", form.args.filter((arg) => arg.trim()).length ? form.args : undefined)
+    setOrDelete(next, "args", form.args.filter(arg => arg.trim()).length ? form.args : undefined)
     setOrDelete(next, "env", nonEmptyRecord(form.env))
     setOrDelete(next, "cwd", form.cwd.trim() || undefined)
   } else {
@@ -211,6 +227,10 @@ export function applyMcpForm(def: Record<string, unknown>, form: McpServerForm):
     next.url = form.url.trim()
     setOrDelete(next, "headers", nonEmptyRecord(form.headers))
   }
+  if (form.protocol === "2026-07-28") next.protocol = form.protocol
+  // Keep an explicit valid "auto"; auto is the default when absent. A value
+  // Pi 1.8 does not accept is not an unknown setting and is dropped.
+  else if (next.protocol !== "auto") delete next.protocol
   setOrDelete(next, "enabled", form.enabled)
   return next
 }

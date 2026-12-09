@@ -1,6 +1,6 @@
 import { test, expect } from "vitest"
 import { scheduleExpression, parseScheduleExpression } from "@/lib/schedules"
-import { supportedThinkingLevels } from "@/lib/thinkingLevels"
+import { supportedThinkingLevels, clampThinkingLevel } from "@/lib/thinkingLevels"
 import { readFileSync } from "node:fs"
 
 test("all schedule presets round trip without shifting time or weekday", () => {
@@ -40,6 +40,30 @@ test("shared thinking levels respect model capability maps", () => {
   expect([
     ...supportedThinkingLevels({ reasoning: true, thinkingLevelMap: { low: null, xhigh: "xhigh", max: null } }),
   ]).toEqual(["off", "minimal", "medium", "high", "xhigh"])
+})
+
+test("pi 1.6.0 GPT-6.2 models encode off/minimal as null and are excluded", () => {
+  // pi 1.6.0 ships GPT-6.2 Astra/Sol with `thinkingLevelMap: {off:null,
+  // minimal:null, low:"low", ...}`; supportedThinkingLevels mirrors pi's
+  // getSupportedThinkingLevels, so both the offline picker and the RPC-backed
+  // clamp must never offer or clamp onto off/minimal for these models.
+  const gpt62 = {
+    reasoning: true,
+    thinkingLevelMap: {
+      off: null,
+      minimal: null,
+      low: "low",
+      medium: "medium",
+      high: "high",
+      xhigh: "xhigh",
+      max: "max",
+    },
+  }
+  expect(supportedThinkingLevels(gpt62)).toEqual(["low", "medium", "high", "xhigh", "max"])
+  // upward-first clamping lands on the nearest supported level
+  expect(clampThinkingLevel("off", supportedThinkingLevels(gpt62))).toBe("low")
+  expect(clampThinkingLevel("minimal", supportedThinkingLevels(gpt62))).toBe("low")
+  expect(clampThinkingLevel("xhigh", supportedThinkingLevels(gpt62))).toBe("xhigh")
 })
 
 test("scheduled tasks use a workspace route and a page with the instructions last", () => {

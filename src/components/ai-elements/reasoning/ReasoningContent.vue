@@ -5,6 +5,8 @@ import { cn } from '@/lib/utils'
 import { computed, useSlots } from 'vue'
 import { Markdown } from 'vue-stream-markdown'
 import { markdownLinkOptions } from '@/lib/linkOptions'
+import { markdownParserOptions } from '@/lib/markdownAutoLink'
+import { markdownCodeWrapControls } from '@/lib/markdownCodeWrap'
 import 'vue-stream-markdown/index.css'
 
 interface Props {
@@ -42,6 +44,12 @@ const md = computed(() => (slotContent.value ?? props.content ?? '') as string)
       props.class,
     )"
   >
-    <Markdown :content="md" :link-options="markdownLinkOptions" :enable-animate="props.animate" />
+    <Markdown
+      :content="md"
+      :link-options="markdownLinkOptions"
+      :parser-options="markdownParserOptions"
+      :controls="markdownCodeWrapControls"
+      :enable-animate="props.animate"
+    />
   </CollapsibleContent>
 </template>

@@ -1,12 +1,55 @@
-//! Streamable HTTP initialize and paginated tools/list, including SSE and session headers.
+//! Streamable HTTP handshakes and paginated tools/list.
+//!
+//! Auto uses Pi 1.8's legacy `initialize` first and falls back to the stateless
+//! `2026-07-28` revision through `server/discover` when the server rejects the
+//! handshake. Forced `2026-07-28` skips `initialize`; stateless requests carry
+//! the protocol metadata in `_meta` and the matching `Mcp-*` HTTP headers.
 use super::config::{def_str, def_string_record};
 use super::protocol::{
-    classify_response, extract_rpc_body, initialize_request, initialized_notification,
-    CHECK_TIMEOUT,
+    discover_request, extract_rpc_body, initialize_request, initialize_version,
+    initialized_notification, validate_discover_result, ProtocolMode, CHECK_TIMEOUT,
+    STATELESS_PROTOCOL_VERSION,
 };
 use super::tools::{parse_tool_defs, tools_list_request, TOOLS_MAX_PAGES};
 use crate::errors::{pix_error, pix_error_detail};
 use serde_json::Value;
+
+struct RawResponse {
+    status: u16,
+    content_type: String,
+    session: Option<String>,
+    body: String,
+}
+
+struct HttpConnection {
+    client: reqwest::Client,
+    url: String,
+    headers: Vec<(String, String)>,
+    session: Option<String>,
+    protocol_version: Option<String>,
+    stateless: bool,
+}
+
+impl HttpConnection {
+    /// POST one JSON-RPC message with the connection's session and negotiated
+    /// protocol headers, plus method-specific `Mcp-*` headers.
+    async fn post(
+        &self,
+        body: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<RawResponse, String> {
+        post_raw(
+            &self.client,
+            &self.url,
+            &self.headers,
+            self.session.as_deref(),
+            self.protocol_version.as_deref(),
+            extra_headers,
+            body,
+        )
+        .await
+    }
+}
 
 fn check_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
@@ -22,8 +65,8 @@ fn check_http_client() -> Result<reqwest::Client, String> {
 /// 配置里的 `url` 只允许 http/https。reqwest 在发送时也会拒绝其他 scheme，
 /// 这里提前拦下并给出明确的 mcpServerInvalid 错误，而不是笼统的连接失败。
 fn validate_http_url(url: &str) -> Result<(), String> {
-    let parsed =
-        url::Url::parse(url).map_err(|_| pix_error("mcpServerInvalid", "该服务器的 url 不是合法地址"))?;
+    let parsed = url::Url::parse(url)
+        .map_err(|_| pix_error("mcpServerInvalid", "该服务器的 url 不是合法地址"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(pix_error(
             "mcpServerInvalid",
@@ -33,85 +76,15 @@ fn validate_http_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Streamable HTTP check: POST an `initialize` request; the response body may
-/// be JSON or an SSE stream (scan `data:` lines for the id-1 response).
-pub(super) async fn check_http(def: &Value) -> Result<u128, String> {
-    let url = def_str(def, "url")
-        .filter(|u| !u.trim().is_empty())
-        .ok_or_else(|| {
-            pix_error(
-                "mcpServerInvalid",
-                "该服务器缺少 command（stdio）或 url（HTTP）",
-            )
-        })?;
-    validate_http_url(&url)?;
-    let client = check_http_client()?;
-    let started = std::time::Instant::now();
-    let mut request = client
-        .post(url)
-        .header("Accept", "application/json, text/event-stream")
-        .json(&serde_json::from_str::<Value>(&initialize_request()).unwrap_or_default());
-    for (name, value) in def_string_record(def, "headers") {
-        request = request.header(name, value);
-    }
-    let response = request
-        .send()
-        .await
-        .map_err(|e| pix_error_detail("mcpCheckConnectFailed", "无法连接到服务器: {detail}", e))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(pix_error_detail(
-            "mcpCheckHttp",
-            "服务器返回 HTTP {detail}",
-            status.as_u16(),
-        ));
-    }
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let body = response
-        .text()
-        .await
-        .map_err(|e| pix_error_detail("mcpCheckBodyFailed", "读取服务器响应失败: {detail}", e))?;
-    if content_type.contains("text/event-stream") {
-        for line in body.lines() {
-            let data = line.strip_prefix("data:").map(str::trim).unwrap_or("");
-            if let Ok(value) = serde_json::from_str::<Value>(data) {
-                match classify_response(&value) {
-                    Some(Ok(())) => return Ok(started.elapsed().as_millis()),
-                    Some(Err(message)) => return Err(message),
-                    None => {}
-                }
-            }
-        }
-        return Err(pix_error(
-            "mcpCheckNoInitialize",
-            "服务器响应流中没有 initialize 结果",
-        ));
-    }
-    let value: Value = serde_json::from_str(body.trim())
-        .map_err(|_| pix_error("mcpCheckNotJsonRpc", "服务器响应不是合法的 JSON-RPC 消息"))?;
-    match classify_response(&value) {
-        Some(Ok(())) => Ok(started.elapsed().as_millis()),
-        Some(Err(message)) => Err(message),
-        None => Err(pix_error(
-            "mcpCheckNotInitialize",
-            "服务器响应不是 initialize 结果",
-        )),
-    }
-}
-
-/// POST one JSON-RPC message to a Streamable HTTP endpoint; returns the
-/// lowercase content type, the `Mcp-Session-Id` response header and the body.
-async fn post_rpc(
+async fn post_raw(
     client: &reqwest::Client,
     url: &str,
     headers: &[(String, String)],
+    session: Option<&str>,
+    protocol_version: Option<&str>,
+    extra_headers: &[(&str, &str)],
     body: &str,
-) -> Result<(String, Option<String>, String), String> {
+) -> Result<RawResponse, String> {
     let mut request = client
         .post(url)
         .header("Accept", "application/json, text/event-stream")
@@ -120,18 +93,20 @@ async fn post_rpc(
     for (name, value) in headers {
         request = request.header(name, value);
     }
+    if let Some(session) = session {
+        request = request.header("Mcp-Session-Id", session);
+    }
+    if let Some(protocol_version) = protocol_version {
+        request = request.header("MCP-Protocol-Version", protocol_version);
+    }
+    for &(name, value) in extra_headers {
+        request = request.header(name, value);
+    }
     let response = request
         .send()
         .await
         .map_err(|e| pix_error_detail("mcpCheckConnectFailed", "无法连接到服务器: {detail}", e))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(pix_error_detail(
-            "mcpCheckHttp",
-            "服务器返回 HTTP {detail}",
-            status.as_u16(),
-        ));
-    }
+    let status = response.status().as_u16();
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -143,16 +118,62 @@ async fn post_rpc(
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
         .map(String::from);
-    let text = response
+    let body = response
         .text()
         .await
         .map_err(|e| pix_error_detail("mcpCheckBodyFailed", "读取服务器响应失败: {detail}", e))?;
-    Ok((content_type, session, text))
+    Ok(RawResponse {
+        status,
+        content_type,
+        session,
+        body,
+    })
 }
 
-/// Streamable HTTP tools/list: initialize (capturing the session id), send
-/// the initialized notification, then page through `tools/list`.
-pub(super) async fn fetch_http_tools(def: &Value) -> Result<Vec<Value>, String> {
+fn http_status_error(response: &RawResponse) -> String {
+    pix_error_detail("mcpCheckHttp", "服务器返回 HTTP {detail}", response.status)
+}
+
+/// One stateless discovery call. Returns a connected stateless session.
+async fn discover_http(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(String, String)],
+) -> Result<HttpConnection, String> {
+    let response = post_raw(
+        client,
+        url,
+        headers,
+        None,
+        Some(STATELESS_PROTOCOL_VERSION),
+        &[("Mcp-Method", "server/discover")],
+        &discover_request(1),
+    )
+    .await?;
+    if !(200..300).contains(&response.status) {
+        return Err(http_status_error(&response));
+    }
+    let result = extract_rpc_body(&response.body, &response.content_type, 1)
+        .ok_or_else(|| {
+            pix_error(
+                "mcpCheckNoInitialize",
+                "服务器响应流中没有 server/discover 结果",
+            )
+        })?
+        .map_err(|message| pix_error_detail("mcpCheckRpc", "{detail}", message))?;
+    validate_discover_result(&result)
+        .map_err(|message| pix_error_detail("mcpCheckRpc", "{detail}", message))?;
+    Ok(HttpConnection {
+        client: client.clone(),
+        url: url.to_string(),
+        headers: headers.to_vec(),
+        session: None,
+        protocol_version: Some(STATELESS_PROTOCOL_VERSION.to_string()),
+        stateless: true,
+    })
+}
+
+async fn connect_http(def: &Value, mode: ProtocolMode) -> Result<HttpConnection, String> {
     let url = def_str(def, "url")
         .filter(|u| !u.trim().is_empty())
         .ok_or_else(|| {
@@ -161,38 +182,109 @@ pub(super) async fn fetch_http_tools(def: &Value) -> Result<Vec<Value>, String> 
                 "该服务器缺少 command（stdio）或 url（HTTP）",
             )
         })?;
-    validate_http_url(&url)?;
+    validate_http_url(url)?;
     let client = check_http_client()?;
     let headers = def_string_record(def, "headers");
 
-    let (content_type, session, body) =
-        post_rpc(&client, &url, &headers, &initialize_request()).await?;
-    let initialize = extract_rpc_body(&body, &content_type, 1)
-        .ok_or_else(|| pix_error("mcpCheckNoInitialize", "服务器响应流中没有 initialize 结果"))?
-        .map_err(|message| pix_error_detail("mcpCheckRpc", "{detail}", message))?;
-    if initialize.is_null() {
+    if mode == ProtocolMode::Stateless {
+        return discover_http(&client, url, &headers).await;
+    }
+
+    // Auto: initialize first, exactly as Pi 1.8. Any JSON-RPC rejection (also
+    // an HTTP 400 carrying one) means the server may only speak the stateless
+    // revision, so ask server/discover next.
+    let initialize = post_raw(
+        &client,
+        url,
+        &headers,
+        None,
+        None,
+        &[],
+        &initialize_request(),
+    )
+    .await?;
+    let rejected = if (200..300).contains(&initialize.status) {
+        match extract_rpc_body(&initialize.body, &initialize.content_type, 1) {
+            Some(Ok(result)) => match initialize_version(&result) {
+                Ok(protocol_version) => {
+                    return Ok(HttpConnection {
+                        client,
+                        url: url.to_string(),
+                        headers,
+                        session: initialize.session,
+                        protocol_version: Some(protocol_version),
+                        stateless: false,
+                    });
+                }
+                // Malformed or stateless initialize results are rejected like a
+                // JSON-RPC error: try `server/discover` on the same endpoint.
+                Err(super::protocol::InitializeFailure::Rejected(_)) => true,
+                Err(super::protocol::InitializeFailure::Unsupported(message)) => {
+                    return Err(pix_error_detail("mcpCheckRpc", "{detail}", message));
+                }
+            },
+            Some(Err(_)) => true,
+            None => {
+                return Err(pix_error(
+                    "mcpCheckNotInitialize",
+                    "服务器响应不是 initialize 结果",
+                ))
+            }
+        }
+    } else if initialize.status == 400 {
+        matches!(
+            extract_rpc_body(&initialize.body, &initialize.content_type, 1),
+            Some(Err(_))
+        )
+    } else {
+        return Err(http_status_error(&initialize));
+    };
+    if !rejected {
         return Err(pix_error(
             "mcpCheckNotInitialize",
             "服务器响应不是 initialize 结果",
         ));
     }
-    let headers = match &session {
-        Some(session) => {
-            let mut with_session = headers;
-            with_session.push(("Mcp-Session-Id".to_string(), session.clone()));
-            with_session
-        }
-        None => headers,
-    };
-    // Notifications usually answer 202 with an empty body; the result is ignored.
-    let _ = post_rpc(&client, &url, &headers, &initialized_notification()).await;
+    discover_http(&client, url, &headers).await
+}
+
+/// Connection check over streamable HTTP. Auto and forced modes go through
+/// the same handshake as tool discovery.
+pub(super) async fn check_http(def: &Value) -> Result<u128, String> {
+    let mode = ProtocolMode::from_def(def)?;
+    let started = std::time::Instant::now();
+    let _connection = connect_http(def, mode).await?;
+    Ok(started.elapsed().as_millis())
+}
+
+/// Streamable HTTP tools/list: handshake with the configured protocol mode,
+/// then page through `tools/list`. Stateless requests carry `_meta` plus
+/// `Mcp-Method`; legacy requests keep the negotiated session and version.
+pub(super) async fn fetch_http_tools(def: &Value) -> Result<Vec<Value>, String> {
+    let mode = ProtocolMode::from_def(def)?;
+    let connection = connect_http(def, mode)
+        .await
+        .map_err(|error| pix_error_detail("mcpToolsFailed", "获取工具定义失败: {detail}", error))?;
+
+    if !connection.stateless {
+        // Notifications usually answer 202 with an empty body; the result is ignored.
+        let _ = connection.post(&initialized_notification(), &[]).await;
+    }
 
     let mut tools: Vec<Value> = Vec::new();
     let mut cursor: Option<String> = None;
     for id in 2..(2 + TOOLS_MAX_PAGES as i64) {
-        let request = tools_list_request(id, cursor.as_deref());
-        let (content_type, _, body) = post_rpc(&client, &url, &headers, &request).await?;
-        let result = extract_rpc_body(&body, &content_type, id)
+        let request = tools_list_request(id, cursor.as_deref(), connection.stateless);
+        let extra_headers: &[(&str, &str)] = if connection.stateless {
+            &[("Mcp-Method", "tools/list")]
+        } else {
+            &[]
+        };
+        let response = connection.post(&request, extra_headers).await?;
+        if !(200..300).contains(&response.status) {
+            return Err(http_status_error(&response));
+        }
+        let result = extract_rpc_body(&response.body, &response.content_type, id)
             .ok_or_else(|| pix_error("mcpToolsNoResponse", "服务器响应中没有 tools/list 结果"))?
             .map_err(|message| pix_error_detail("mcpCheckRpc", "{detail}", message))?;
         tools.extend(parse_tool_defs(&result));
@@ -221,35 +313,49 @@ mod tests {
         assert!(validate_http_url("https://example.com/mcp").is_ok());
         // Other schemes fail with the explicit code before any request is made.
         let file_err = validate_http_url("file:///etc/passwd").unwrap_err();
-        assert!(file_err.contains("mcpServerInvalid"), "unexpected: {file_err}");
+        assert!(
+            file_err.contains("mcpServerInvalid"),
+            "unexpected: {file_err}"
+        );
         assert!(validate_http_url("ftp://example.com/mcp").is_err());
         assert!(validate_http_url("not a url").is_err());
     }
 
-    /// Serve one canned HTTP response on 127.0.0.1 and return the base URL.
-    async fn serve_once(response: String) -> String {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    /// Serve a fixed sequence of complete HTTP responses on 127.0.0.1.
+    async fn serve_sequence(responses: Vec<String>) -> String {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                return;
-            };
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut buf = [0u8; 4096];
-            let _ = socket.read(&mut buf).await;
-            let _ = socket.write_all(response.as_bytes()).await;
+            for response in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
         });
         format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    fn response(status: &str, content_type: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
     }
 
     #[tokio::test]
     async fn check_http_does_not_follow_redirects() {
         // The redirect target is a closed port: a client that followed the
         // redirect would report a connect failure instead of the 302 itself.
-        let url = serve_once(
+        let url = serve_sequence(vec![
             "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/mcp\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 .to_string(),
-        )
+        ])
         .await;
         let err = check_http(&http_def(&url)).await.unwrap_err();
         assert!(err.contains("mcpCheckHttp"), "unexpected error: {err}");
@@ -257,15 +363,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_http_accepts_plain_initialize_response() {
+    async fn check_http_auto_accepts_legacy_initialize_response() {
         // The no-redirect policy must not affect servers that answer directly.
-        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}"#;
-        let url = serve_once(format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        ))
-        .await;
-        let latency = check_http(&http_def(&url)).await.expect("check should pass");
+        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1"}}}"#;
+        let url = serve_sequence(vec![response("200 OK", "application/json", body)]).await;
+        let latency = check_http(&http_def(&url))
+            .await
+            .expect("check should pass");
         assert!(latency < 15_000);
+    }
+
+    #[tokio::test]
+    async fn check_http_auto_falls_back_on_http_400_rejection() {
+        let rejection = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"initialize unsupported"}}"#;
+        let discover = r#"{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{}}}"#;
+        let url = serve_sequence(vec![
+            response("400 Bad Request", "application/json", rejection),
+            response("200 OK", "application/json", discover),
+        ])
+        .await;
+        check_http(&http_def(&url))
+            .await
+            .expect("auto should fall back to server/discover");
+    }
+
+    #[tokio::test]
+    async fn check_http_forced_stateless_uses_server_discover() {
+        let discover = r#"{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{}}}"#;
+        let url = serve_sequence(vec![response("200 OK", "application/json", discover)]).await;
+        let def = serde_json::json!({ "url": url, "protocol": "2026-07-28" });
+        check_http(&def)
+            .await
+            .expect("forced stateless check should pass");
+    }
+
+    #[tokio::test]
+    async fn fetch_http_tools_forced_stateless_lists_tools() {
+        let discover = r#"{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}}"#;
+        let tools = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"remote","description":"Remote tool","inputSchema":{"type":"object"}}]}}"#;
+        let url = serve_sequence(vec![
+            response("200 OK", "application/json", discover),
+            response("200 OK", "application/json", tools),
+        ])
+        .await;
+        let def = serde_json::json!({ "url": url, "protocol": "2026-07-28" });
+        let tools = fetch_http_tools(&def)
+            .await
+            .expect("tool discovery should pass");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "remote");
+        assert_eq!(tools[0]["description"], "Remote tool");
     }
 }

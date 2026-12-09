@@ -21,6 +21,8 @@ export interface ModelRef {
 export interface AppConfig {
   /** Settings-page preferences, serialized by configPreference.ts. */
   preferences?: Record<string, string>
+  /** 偏好写入的单调修订号，由 `app_preference_set` 递增（旧后端缺省 0）。 */
+  preferencesRevision?: number
   piPath?: string
   lastProject?: string
   /** 应用自身更新通道（app_update.rs），缺省为 stable */
@@ -103,10 +105,21 @@ export function toggleDevtools(): Promise<boolean> {
   return invoke<boolean>("devtools_toggle").catch(() => false)
 }
 
+/** 设置主窗口 webview 的整体缩放（1 = 100%，TZD-168）。
+ *  浏览器预览与远程端没有该能力（远程端后端会回 `desktopOnlyAction`）：`isDesktop` 为假时
+ *  直接 resolve（无操作），失败**向上抛**，由 `lib/uiZoom.ts` 清掉「已生效值」并在下一次
+ *  同值变更时重试 —— 吞掉错误会让偏好里的百分比与界面缩放长期不一致。 */
+export function setWebviewZoom(scaleFactor: number): Promise<void> {
+  if (!isDesktop) return Promise.resolve()
+  return invoke<void>("set_webview_zoom", { scaleFactor })
+}
+
 export const getConfig = () => invoke<AppConfig>("app_config_get")
 
 export const saveConfig = (config: AppConfig) => invoke<void>("app_config_save", { config })
-export const saveConfigPreference = (key: string, value: string) => invoke<void>("app_preference_set", { key, value })
+/** 写入一条偏好；返回主机的新修订号（旧后端可能返回 undefined，按无修订号处理）。 */
+export const saveConfigPreference = (key: string, value: string) =>
+  invoke<number | undefined>("app_preference_set", { key, value })
 export const onAppConfigChanged = (handler: (config: AppConfig) => void) =>
   listen<AppConfig>("pi://app-config-changed", event => handler(event.payload))
 

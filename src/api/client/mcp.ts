@@ -42,7 +42,9 @@ export interface McpServerStatus {
   /** Connection error, e.g. the tail of a stdio server's stderr. */
   error?: string | null
   /** Tool definitions fetched over MCP `tools/list` (enabled connected
-   *  servers only); null when the fetch failed or did not run. */
+   *  servers only); null when the fetch failed or did not run. Pi's
+   *  `mcp list --json` reports tool names only, so definitions still come
+   *  from the same handshake Pi 1.8 uses. */
   toolDefs?: McpToolDef[] | null
   [key: string]: unknown
 }
@@ -62,7 +64,8 @@ export interface McpStatusResult {
  *  user request only (no polling). */
 export const getMcpStatus = (project?: string) => invoke<McpStatusResult>("mcp_status", { project: project ?? null })
 
-/** Result of a single-server MCP `initialize` handshake check. */
+/** Result of a single-server MCP handshake check (Pi 1.8 `auto` or forced
+ *  stateless `2026-07-28`). */
 export interface McpCheckResult {
   ok: boolean
   latencyMs: number | null
@@ -70,7 +73,7 @@ export interface McpCheckResult {
   error: string | null
 }
 
-/** Runs a real MCP initialize handshake against one server definition from
- *  the scope's mcp.json (15s timeout), without touching other servers. */
+/** Runs a real MCP handshake against one server definition from the scope's
+ *  mcp.json (15s timeout), without touching other servers. */
 export const checkMcpServer = (scope: McpScope, name: string, project?: string) =>
   invoke<McpCheckResult>("mcp_check", { scope, name, project: project ?? null })

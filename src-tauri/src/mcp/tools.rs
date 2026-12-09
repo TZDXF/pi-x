@@ -1,14 +1,21 @@
 //! tools/list requests, pagination limits and model-facing tool definition projection.
+use super::protocol::stateless_params;
 use serde_json::{json, Value};
 use std::time::Duration;
 
 /// JSON-RPC `tools/list` request; ids are assigned by the caller for matching.
-pub(super) fn tools_list_request(id: i64, cursor: Option<&str>) -> String {
+/// Stateless (2026-07-28) requests add the protocol metadata to `params._meta`.
+pub(super) fn tools_list_request(id: i64, cursor: Option<&str>, stateless: bool) -> String {
     let mut params = serde_json::Map::new();
     if let Some(cursor) = cursor {
         params.insert("cursor".to_string(), json!(cursor));
     }
-    serde_json::json!({
+    let params = if stateless {
+        stateless_params(Some(params))
+    } else {
+        Value::Object(params)
+    };
+    json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "tools/list",
@@ -104,11 +111,19 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_request_carries_cursor() {
-        let first: Value = serde_json::from_str(&tools_list_request(2, None)).unwrap();
+    fn tools_list_request_carries_cursor_and_stateless_meta() {
+        let first: Value = serde_json::from_str(&tools_list_request(2, None, false)).unwrap();
         assert_eq!(first["method"], "tools/list");
         assert!(first["params"].as_object().unwrap().is_empty());
-        let paged: Value = serde_json::from_str(&tools_list_request(3, Some("cur"))).unwrap();
+        let paged: Value =
+            serde_json::from_str(&tools_list_request(3, Some("cur"), false)).unwrap();
         assert_eq!(paged["params"]["cursor"], "cur");
+        let stateless: Value =
+            serde_json::from_str(&tools_list_request(4, Some("cur"), true)).unwrap();
+        assert_eq!(stateless["params"]["cursor"], "cur");
+        assert_eq!(
+            stateless["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
+            super::super::protocol::STATELESS_PROTOCOL_VERSION
+        );
     }
 }

@@ -11,12 +11,14 @@ import { Message, MessageContent } from "@/components/ai-elements/message"
 import { Loader } from "@/components/ai-elements/loader"
 import { QueueItem, QueueItemContent, QueueList, QueueSection } from "@/components/ai-elements/queue"
 import PiXLogo from "@/components/PiXLogo.vue"
-import ComposerText from "@/components/ComposerText.vue"
 import VirtualMessage from "@/components/VirtualMessage.vue"
 import ConversationTimeline from "@/components/ConversationTimeline.vue"
 import ChatUserPrompt from "./ChatUserPrompt.vue"
+import CollapsiblePromptText from "./CollapsiblePromptText.vue"
 import CodeCommentPreview from "./CodeCommentPreview.vue"
 import type { ParsedCodeComment } from "@/lib/codeComments"
+import type { RevealRequest } from "@/lib/revealScroll"
+import type { PendingCodeComment } from "@/stores/codeComments"
 import { useWorkspaceStore } from "@/stores/workspace"
 import ChatErrorRecord from "./ChatErrorRecord.vue"
 import ChatAssistantTurn from "./ChatAssistantTurn.vue"
@@ -28,8 +30,8 @@ import ConversationSelectionMenu from "./ConversationSelectionMenu.vue"
 import ConversationSelectionPopup from "./ConversationSelectionPopup.vue"
 import { useSelectionQuotes } from "@/composables/useSelectionQuotes"
 import { useTurnChanges } from "@/composables/useTurnChanges"
-import { CONVERSATION_SELECTION_MAX_TEXT_LENGTH } from "@/lib/conversationSelections"
-import type { AuxAskPayload } from "@/lib/auxSelection"
+import { CONVERSATION_SELECTION_MAX_TEXT_LENGTH, type ParsedConversationSelection } from "@/lib/conversationSelections"
+import type { AuxAskPayload, AuxAskTarget, AuxTargetOption } from "@/lib/auxSelection"
 import { formatCodedError } from "@/lib/backendError"
 import type { TimelineTurn } from "@/lib/conversationTimeline"
 import { isWaitingForReply, type useChatTurnList } from "@/composables/useChatTurnList"
@@ -51,6 +53,8 @@ const props = defineProps<{
    * 的引用桶，不能落到主会话的单例（同项目下两者 scope 相同，会真的串）。
    */
   auxRuntimeId?: string
+  /** 主会话多 aux 时的选择项；aux 面板内不传，仍直接投递到本实例。 */
+  auxTargets?: AuxTargetOption[]
 }>()
 const emit = defineEmits<{
   historyScroll: [event: Event]
@@ -61,12 +65,13 @@ const emit = defineEmits<{
   openReview: [path: string]
   fork: [index: number]
   /** 划词菜单的"在辅助对话中提问"（TZD-103）：由父层路由到 aux 注册表。 */
-  auxAsk: [payload: AuxAskPayload]
+  auxAsk: [payload: AuxAskPayload, target?: AuxAskTarget]
+  "insert-code-comment": [comment: PendingCodeComment]
 }>()
 const changes = useTurnChanges(props.session, props.ui)
 const { t } = useI18n()
 const workspace = useWorkspaceStore()
-const openedComment = ref<ParsedCodeComment | null>(null)
+const openedFileReference = ref<ParsedCodeComment | ParsedConversationSelection | null>(null)
 const commentRoots = computed(() => [
   props.project,
   ...workspace.projectFolders(props.project).filter(root => root !== props.project),
@@ -74,10 +79,11 @@ const commentRoots = computed(() => [
 watch(
   () => [props.project, props.session.sessionFile],
   () => {
-    openedComment.value = null
+    openedFileReference.value = null
   },
 )
-/** 停止等待中的自动重试：取消延时并不再重试，pi 经 auto_retry_end 报告取消。 */
+/** 停止自动重试：pi 的 abort 会先取消退避延时，再中断已在飞行中的重试请求
+ *  （abort_retry 只取消延时，请求发出后就变成空操作）。 */
 async function stopRetry() {
   try {
     await props.session.abortRetry()
@@ -88,10 +94,38 @@ async function stopRetry() {
 // Kept outside VirtualMessage: virtualization may unmount an answer, but must
 // not forget that its process was already materialized.
 const openedProcesses = reactive(new Set<number>())
+// 折叠态按 entry id 记：虚拟行卸载后重建仍记得用户已经展开过（TZD-138）。
+// 只影响只读展示，正文/复制/编辑重发永远用完整原文。
+const expandedPrompts = reactive(new Set<number>())
 watch(
   () => props.session.sessionFile,
-  () => openedProcesses.clear(),
+  () => {
+    openedProcesses.clear()
+    expandedPrompts.clear()
+  },
 )
+/** 冷启动回显的首条提问与真实 entry 不同源，用自己的展开态。 */
+const pendingPromptExpanded = ref(false)
+watch(
+  () => props.ui.pendingUserMessage,
+  () => {
+    pendingPromptExpanded.value = false
+  },
+)
+function togglePrompt(entryId: number) {
+  if (expandedPrompts.has(entryId)) expandedPrompts.delete(entryId)
+  else expandedPrompts.add(entryId)
+}
+/**
+ * 定位裁剪区里的引用的前置动作（TZD-138 P2）：展开正文并让锚点重算。
+ * 入口只处理“确实被裁着”的情况（判定在 `useSelectionQuotes` 里用 DOM 几何做），
+ * 已展开就返回 `false`，避免无意义的重复渲染。
+ */
+function revealClippedPrompt(entryId: number) {
+  if (expandedPrompts.has(entryId)) return false
+  expandedPrompts.add(entryId)
+  return true
+}
 const conversation = ref<InstanceType<typeof Conversation> | null>(null)
 const {
   selectionRoot,
@@ -110,12 +144,39 @@ const {
   renderedEntries: () => props.renderedEntries,
   conversation,
   auxRuntimeId: props.auxRuntimeId,
+  revealClippedPrompt,
 })
 defineExpose({
   historyViewport: () => conversation.value?.$el?.querySelector('[role="log"]') ?? null,
   stopScroll: () => conversation.value?.stopScroll(),
   scrollToBottom: () => conversation.value?.scrollToBottom(),
-  scrollToMessage: (id: number) => conversation.value?.scrollToMessage(id),
+  /**
+   * 面板对外的"跳到某条消息"= **一笔**归因正确的滚动（`Conversation.scrollToMessage`，
+   * TZD-135 语义）+ 停稳后的复核校正（TZD-138：虚拟行重挂/测高会让目标停在视口外）。
+   *
+   * 两步放在这一层组合，`Conversation` 自己保持单笔语义 —— 它的事件计数用例
+   * （TZD-135 的 `conversation-scroll-follow`）直接调用 `Conversation.scrollToMessage`，
+   * 不应被校正写入干扰。
+   *
+   * `options.animated === false` 让首轮直接落位：时间轴跳转常要跨成百上千屏，平滑动画在
+   * 长距离上既慢又会在虚拟行重挂/测高时被打断（TZD-148）。跨入口的引用定位仍走动画。
+   */
+  scrollToMessage: async (id: number, request?: RevealRequest, options?: { animated?: boolean }): Promise<boolean> => {
+    // 身份在这里**一次性取得**，两步共用：校正若自己再领一个，就会把已被顶替的旧定位
+    // 重新变成"最新"，反过来抢走用户后来那次定位的滚动权。
+    const shared = request ?? conversation.value?.beginRevealRequest?.() ?? undefined
+    await conversation.value?.scrollToMessage(id, shared, options)
+    return (await conversation.value?.settleScrollToMessage?.(id, shared)) ?? false
+  },
+  /** 与 `Conversation.scrollToMessage` 同义：只有那一笔滚动，不做校正（TZD-135 用例用）。 */
+  scrollToMessageOnce: (id: number, request?: RevealRequest) =>
+    conversation.value?.scrollToMessage(id, request) ?? false,
+  revealInViewport: async (target: Element, options?: { animated?: boolean; request?: RevealRequest }) =>
+    (await conversation.value?.revealInViewport?.(target, options)) ?? false,
+  beginRevealRequest: () => conversation.value?.beginRevealRequest() ?? null,
+  withAnchorLock: async <T>(run: () => Promise<T>) =>
+    conversation.value?.withAnchorLock ? conversation.value.withAnchorLock(run) : run(),
+  isRevealActive: () => conversation.value?.isRevealActive?.() ?? false,
   locateSelection,
   editSelection,
 })
@@ -202,7 +263,10 @@ onBeforeUnmount(() => {
                 v-if="entry.kind === 'user'"
                 :entry="entry"
                 :edit="edit"
-                @open-code-comment="openedComment = $event"
+                :prompt-expanded="expandedPrompts.has(entry.id)"
+                @toggle-prompt="togglePrompt(entry.id)"
+                @open-code-comment="openedFileReference = $event"
+                @open-selection="openedFileReference = $event"
                 @preview-image="emit('previewImage', $event)"
                 @copy-text="emit('copyText', $event)"
                 @edit-textarea="emit('editTextarea', $event)"
@@ -246,7 +310,12 @@ onBeforeUnmount(() => {
             </div>
             <MessageContent>
               <div class="text-sm">
-                <ComposerText :text="ui.pendingUserMessage.text" />
+                <!-- 冷启动回显的气泡与真实提问同样折叠，避免秒级启动等待时糊一屏正文。 -->
+                <CollapsiblePromptText
+                  :text="ui.pendingUserMessage.text"
+                  :expanded="pendingPromptExpanded"
+                  @toggle="pendingPromptExpanded = !pendingPromptExpanded"
+                />
               </div>
             </MessageContent>
           </div>
@@ -318,8 +387,9 @@ onBeforeUnmount(() => {
   <ConversationSelectionMenu
     :root="selectionRoot"
     :max-text-length="CONVERSATION_SELECTION_MAX_TEXT_LENGTH"
+    :aux-targets="auxTargets"
     @quote="onSelectionQuote"
-    @aux-ask="emit('auxAsk', $event)"
+    @aux-ask="(payload, target) => emit('auxAsk', payload, target)"
   />
   <ConversationSelectionPopup
     :state="selectionPopup"
@@ -327,5 +397,11 @@ onBeforeUnmount(() => {
     @remove="onSelectionRemove"
     @cancel="onSelectionCancel"
   />
-  <CodeCommentPreview :comment="openedComment" :roots="commentRoots" @close="openedComment = null" />
+  <CodeCommentPreview
+    :comment="openedFileReference"
+    :roots="commentRoots"
+    :comment-project="auxRuntimeId ? undefined : session.cwd || project"
+    @close="openedFileReference = null"
+    @insert-code-comment="emit('insert-code-comment', $event)"
+  />
 </template>

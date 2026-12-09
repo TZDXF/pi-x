@@ -62,25 +62,31 @@
 
 格式（置于 prompt 最前）：`<aux_parent_context>…</aux_parent_context>` + 空行 + 提问正文。
 
-| #   | 文件                                            | 实现                                                 | 验收                                                              |
-| --- | ----------------------------------------------- | ---------------------------------------------------- | ----------------------------------------------------------------- |
-| 1   | `src/lib/promptContexts.ts:32`                  | 剥离/重组该前缀块，首发与读回共用                    | 单测四种输入；序列化与解析互逆                                    |
-| 2   | `src/stores/session/history.ts:150`             | 重建 user entry 存完整 prompt + 拆分后的可见正文     | `loadHistory` 后 parentContext 有值、visibleText 无块；老历史不变 |
-| 3   | `src/components/chat/ChatUserPrompt.vue:32/126` | 折叠块默认收起；复制只用 visibleText                 | 复制字符串不含 `<aux_parent_context>`                             |
-| 4   | `src/composables/usePromptEdit.ts:62/93`        | P1：aux **仅改显示、不重发**；主会话保存时块原样保留 | 块字节不变；aux 下 transport 零写入（无 `rewind_prompt`）         |
-| 5   | `src/lib/conversationTimeline.ts:89/105`        | 两处摘要用 visibleText                               | question 不含块；rank/entryId 对齐不变                            |
+| #   | 文件                                           | 实现                                                             | 验收                                                                    |
+| --- | ---------------------------------------------- | ---------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| 1   | `src/lib/promptContexts.ts:32`                 | 剥离/重组该前缀块，首发与读回共用                                | 单测四种输入；序列化与解析互逆                                          |
+| 2   | `src/stores/session/history.ts:150`            | 重建 user entry 存完整 prompt + 拆分后的可见正文                 | `loadHistory` 后 parentContext 有值、visibleText 无块；老历史不变       |
+| 3   | `src/components/chat/ChatUserPrompt.vue:32/88` | 气泡**不渲染**该块（TZD-119 移除了折叠块）；复制只用 visibleText | 复制字符串不含 `<aux_parent_context>`；气泡无 `data-aux-parent-context` |
+| 4   | `src/composables/usePromptEdit.ts:62/93`       | P1：aux **仅改显示、不重发**；主会话保存时块原样保留             | 块字节不变；aux 下 transport 零写入（无 `rewind_prompt`）               |
+| 5   | `src/lib/conversationTimeline.ts:89/105`       | 两处摘要用 visibleText                                           | question 不含块；rank/entryId 对齐不变                                  |
 
 **编辑重发**：`session.ts:499` 必发 `rewind_prompt`（M0 拒绝、aux 无文件）→ P1 不做，不绕过。"内存会话的编辑重发"（追加修正 prompt 而非回滚）列为后续事项。
 
 ## 5. 生命周期
 
-- Tab 注册表模块级 `src/stores/auxChat.ts`（键 runtimeId，含 parentRuntimeId/clientId/tabId/ordinal），`ChatView` 挂载时 hydrate；切父会话 Pane 卸载、store 与进程存活，回切重建。`force-mount + v-show` 只保证同父组件内隐藏不卸载。
+- Tab 注册表模块级 `src/stores/auxChat.ts`（键 runtimeId，含 parentRuntimeId/clientId/tabId/ordinal），`ChatView` 挂载时 hydrate；切父会话 Pane 卸载、store 与进程存活，回切重建。`force-mount + v-show` 只保证同父组件内隐藏不卸载。槽位 id 由各父会话分别从 1 分配，显示、标题、未答标记必须按 `parentRuntimeId + tabId` 联合查找，不能用裸 tabId 全局匹配。
+- **槽位恢复按类型、不按数字 id**（TZD-131）：`aux` 槽位永不落盘，侧栏组被 24 组容量 LRU 淘汰后重挂载时，落盘的普通 Tab 会**重新分配** 1..n 的 id —— 可能与存活实例记着的旧 `tabId` 撞号（先 aux(1) 再 files(2)，重挂载后 files 拿 1）。`useAuxTabs` 的 `restoreSlots` 因此以“该 id 上确实是一个 `aux` 槽位、且未被同父会话的另一个实例认领”为判据补槽位（未被认领的现存 `aux` 槽位优先复用，避免旧 id 被普通 Tab 顶掉时多出一格空槽），关闭与划词路由（`closeTab` / `activeAuxTab`）同样按「**本父会话 + 本组槽位**」解析：本组没有该槽位或坐的是普通 Tab 时只撤槽位、不发 kill（不按裸 id 查全局实例表 —— A、B 的首个 aux 也都是 `id=1`，否则重复关闭或过期手势会误关另一会话的存活实例）；坐的是 `aux` 槽位时先同步撤槽位（TZD-130），再按已解析实例的 `runtimeId` 关进程；否则恢复后 aux 没有入口，关闭同号普通 Tab 会发出 `kill(aux)` 中断用户对话。常驻用例：`tests/aux-slot-restore.test.ts`。
+- **异步创建收尾不用旧槽位 id**（TZD-131）：`addAux` / `openForAsk` 会等到 spawn/handshake 完成，期间身份键变化会重排槽位，创建时捕获的 id 可能已属于普通 Tab 或已不存在。因此成功时按实例**当前** `tabId` 验证“本组 aux 槽 + 该实例占据”后才激活；失败或已在途被关闭时只撤“仍为 `aux` 且无实例认领”的格，绝不按旧 id 删普通 Tab 及其落盘布局。
+- **组获准后重试补槽位**（TZD-131 收尾）：构造期补不上不是终态 —— 组数满时 `addSidebarTab` 返回 `null`，而组可能稍后才被**延迟准入**（`useSidebarTabs` 的排队回调）。`useSidebarTabs` 因此在组获准且带上落盘载荷后回调 `onGroupAdopted`，`useChatViewSidebar` 把它接到 `aux.restoreSlotsNow` 幂等补一次；否则存活 aux 会在侧栏无任何入口（既看不到也关不掉）。回调必须晚于 hydrate，否则刚补的 aux 槽位会被 `hydrateGroup` 的整表重建覆盖。缺槽仍不 kill。
+- **满槽补不上就收回槽位号**（TZD-131）：单个侧栏组最多 20 条，换键/淘汰重挂载时若组已满，补不上槽位的实例保留进程与 store（缺槽不 kill），但把 `tabId` 置为 `null` —— 它因此**退出**按槽位的显示/关闭查找，不会用旧号被后来的新建撞上（同父同号会让显示/关闭都命中旧的、新的没有入口）。名额一空出（关闭普通/aux Tab）先给这些实例补格，再允许新建；`addAux` / `openForAsk` 在有人等槽时优先补回它并回报该实例。
+- **投递前只看当前组入口**（TZD-131）：实例表里的 `tabId` 是"上一次分配到的号"，组被淘汰/排队/换键后与当前组无关。判据是接线层注入的 `AuxAskRouter.entry(tab)`（**必填**：槽位存在 + 类型为 `aux` + 由该实例占据，读的是**当前侧栏组**）；**没有当前 router 即视为无入口，不设实例表兜底** —— 父 `ChatView` 卸载后 router 已注销，正是"不能投递"的状态。候选过滤（`auxDeliverableFor`）、显式 target、自动路由以及**异步新建返回后**的收尾都走它，且异步返回后问的是**当前** router（已重挂载且入口有效则正常投递）。无入口一律 `unavailable`、不写引用桶；等位实例的进程、草稿与自动补槽保留（不为腾位杀既有对话）。
 - 草稿仅内存 `src/stores/auxDrafts.ts`（不写 localStorage、不改 `composerDrafts`）；附件保留原始 `File`，blob URL 由 `PromptInput.onBeforeUnmount` revoke。
 - 引用按 runtime 分桶 `src/stores/auxSelections.ts`，捕获/展示/发送/清理同源；主会话 `useChatSendControl` 的 clear 时机不变。
 - 回收（TZD-104 落地位置见 §11）：不续期探针（不经 `RpcState::process`，不刷 `last_activity`；`last_user_activity` 只在 prompt/steer/follow_up 更新）+ 租约（`aux_claim/aux_release` 心跳 20s，**租约 TTL 90s**：停心跳的条目在 claim/list/reap 任一入口惰性过期，过期只让 `claims` 归零、仍由 30 分钟空闲门槛兜底）+ 三条件（非流式非待答无在途 ∧ 无未过期租约 ∧ 空闲 >30 分钟）。判定与 kill 在租约表同一把锁内仲裁（`begin_reap` 置 `reaping` 墓碑，`claim` 见墓碑即 `auxLeaseReaping`）；`aux_release` **只认 lease token**，clientId 只是标识不是凭证。`aux_*` 只注册为宿主命令（桌面 `lib.rs` + 远程 dispatch），**不进 JSONL 白名单**，不写 stdin、不改 policy。
-- 销毁：墓碑 → 取消计时器 → `session.clear()` → `ui.clear()` + 补 `toasts`/`toastTimers`/`pendingEditorText`/`responding` → 清草稿与引用桶 → `rpc_kill` → 释放租约 → store `$dispose()` + Pinia state。迟到 `pi://exit`/事件走 `auxStore.get(id)`，墓碑命中丢弃，不 `sessionFor` 重建。创建中的实例计入上限（5），关闭置 `cancelRequested`。
+- 销毁：墓碑 → 取消计时器 → `session.clear()` → `ui.clear()` + 补 `toasts`/`toastTimers`/`pendingEditorText`/`responding` → 清草稿与引用桶 → `rpc_kill` → 释放租约 → store `$dispose()` + Pinia state。迟到 `pi://exit`/事件走 `auxStore.get(id)`，墓碑命中丢弃，不 `sessionFor` 重建。创建中的实例同步入表，关闭置 `cancelRequested`。
+- **创建窗口内可用，关闭同帧生效**（TZD-155）。①实例一入表就同步建好 session/ui store 与自己的引用桶，因此 `creating` 期间提问**直接投进该实例的桶**（`auxPendingCreationTab`），面板也先渲染页面骨架与输入区、只留一条轻量状态提示（不再整块「加载中」盖住页面），发送动作由 `lib/auxReady.ts` 等到 `ready` 再放行；`error` 立刻失败、超时 30s 兜底，两者都把这次提交的文本留下 —— 输入区还在就写回输入框，**已经随失败态卸载**（`bridge === null`）则由 `onStartFailed` 存回本实例草稿，重试回到 `ready` 后由 `useAuxDraft` 的 `initialDraft`（读当前草稿，不是挂载快照）放回输入框；创建期间关闭会解除该实例的去重键，随即再提问必须新建（不复用注定返回 `null` 的在途创建），只有父会话本身不可用（router 未接线、侧栏无空位）才保留 `auxChat.askFailed`。②`closeAux` 在第一个 `await` 之前摘实例并广播 `onAuxInstanceRemoved`，`useAuxTabs` 在同一同步步骤里撤掉**本父会话、本组、类型为 `aux`** 且已无实例认领的槽位 —— Tab 与面板内容同帧消失，不出现「内容先关、Tab 后关」。常驻用例：`tests/aux-creation-window.test.ts`、`tests/aux-ready.test.ts`、`tests/aux-start-failure-draft.test.ts`。
 - 对话框：`ExtensionDialog` 传 aux `session-id`；`StatusBar` 只展示；隐藏 Tab 不渲染弹框并出未答标记；有 timeout 由 `activity.rs` 过期，无 timeout 关闭时先发 `cancelled`；aux 的 `notifyQuestion`/`notifyTurnComplete`/`setTitle` 静默。
-- 资源：单进程空闲基线约 138MB RSS（实测，非峰值）；上限 5 → 约 0.75GB 空闲基线。artifacts 上限 200 条 / 32 MiB（含 before+after），超限丢最旧并标记；单文件 2 MiB（`pix-file-changes.js:6`）。`pix-file-changes` 只跟踪成功的 `edit`/`write`，bash/powershell 改文件不产卡。**远程 aux 不承诺差异卡**（`rpc.rs:303` 仅 LocalPi 注入）。
+- 资源：单进程空闲基线约 138MB RSS（实测，非峰值）；实例数量不设辅助对话专属上限，通用侧栏容量与 30 分钟空闲回收规则不变。artifacts 上限 200 条 / 32 MiB（含 before+after），超限丢最旧并标记；单文件 2 MiB（`pix-file-changes.js:6`）。`pix-file-changes` 只跟踪成功的 `edit`/`write`，bash/powershell 改文件不产卡。**远程 aux 不承诺差异卡**（`rpc.rs:303` 仅 LocalPi 注入）。
 
 ## 6. 验收矩阵
 
@@ -112,8 +118,8 @@
 
 | 职责                                                                | 文件                                                                      |
 | ------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| 实例注册表（Tab/序号/上限 5/关闭销毁、clientId）                    | `src/stores/auxChat.ts`                                                   |
-| 纯逻辑（前缀、上限、序号分配）                                      | `src/lib/auxRuntime.ts`                                                   |
+| 实例注册表（Tab/序号/关闭销毁、clientId）                           | `src/stores/auxChat.ts`                                                   |
+| 纯逻辑（前缀、序号分配）                                            | `src/lib/auxRuntime.ts`                                                   |
 | 草稿（仅内存）                                                      | `src/stores/auxDrafts.ts` + `src/composables/useAuxDraft.ts`              |
 | `aux_spawn` 前端调用（独立字段，无拼接）                            | `src/api/client/process.ts` 的 `spawnAuxPi`                               |
 | 启动上下文（继承模型/工作区/SSH 连接）+ 逐段判活的 `initAuxSession` | `src/lib/auxLaunch.ts`（纯逻辑）+ `src/lib/auxSpawn.ts`（调用）           |
@@ -133,8 +139,6 @@
   记名）与重连恢复（只恢复本机 clientId 条目，见 §11）。**不另生成第二份标识**。
 - `activeAuxFor` / `closeAllFor`：划词复用与"父会话关闭即销毁"（§5/§10 已在用）。
 - `auxLiveCount` / `auxModelTargetKey` / `hasConversation`：仅测试与诊断使用，可接受。
-- `RightSidebar` 的 `aux-limit` 事件：名额已满时入口本就禁用，该事件是"用户仍点到
-  禁用态"的可执行提示兜底，实际几乎不可达但保留。
 
 与规格正文的**两处写法差异**（**非等价**：§5 的 `cancelRequested` 语义由下面的机制实现）：
 
@@ -170,7 +174,7 @@ refreshThinkingLevels → applyRememberedSelection`，关闭落在首批飞行�
    **对公共 `stores/session.ts` 的唯一改动是加宽导出**：`refreshThinkingLevels` 原本
    只在 store 内部用，`initAuxSession` 需要逐段调用它，因此进了 store 的返回值；
    `init()` 本身一行未改（主会话行为不变）。
-   `aux` 槽位永不落盘（`persistedFromTabs` / `normalizePersistedSidebarTabs` 的白名单只含 review/files/terminal/browser），上限 5 是 `auxChat` 自己的计数，与侧栏 20 条 / 24 组无关。
+   `aux` 槽位永不落盘（`persistedFromTabs` / `normalizePersistedSidebarTabs` 的白名单只含 review/files/terminal/browser）。辅助对话不设专属实例上限，通用侧栏 20 条 / 24 组规则不变。
 
 ## 9. 上下文取材与折叠块（TZD-102 落地）
 
@@ -196,7 +200,7 @@ refreshThinkingLevels → applyRememberedSelection`，关闭落在首批飞行�
    `get_messages` → `session_history`：`get_entries` 返回空（无已提交输入）或失败时才
    下探，`get_messages` 是压缩投影语义的备选（规格 §3 也列了它），文件兜底最后。
 2. §4 的成块顺序：块在 prompt **最前**，`get_entries` 侧的重建则把块从可见正文里剥出、
-   存进 `UserEntry.parentContext` / `parentContextBlock`（气泡默认收起、复制只用可见
+   存进 `UserEntry.parentContext` / `parentContextBlock`（**气泡不显示该块**、复制只用可见
    正文、编辑重发原样拼回块）。历史重建仍用同一个解析器
    `parseComposerPromptContexts`，因此首发/读回不会漂。
 
@@ -237,11 +241,13 @@ null / 抛错 / 被身份过滤空之后**再取一次** `get_entries`（竞态�
 
 **路由**（`stores/auxChat.ts` 的 `askInAux`）：**入口优先** —— 先确认该父会话的
 router 存在，再谈复用与新建；router 不存在（父 `ChatView` 已卸载）返回 `unavailable`
-且**不写任何桶**。入口可用时：有激活的 aux Tab → 追加到它的桶并把槽位切成激活；
-没有激活但有存活实例 → 复用最近一个（不新开，避免撞 5 个上限与面板碎片化）；
-一个都没有 → 新建后投递。连点同一手势只建一个实例（`pendingCreations` 复用 +
-`appendConversationSelection` 判重）。入口缺失/名额满/引用超限各有一次用户可见提示
-（`lib/auxAsk.ts`）。
+且**不写任何桶**。入口可用时：没有 aux → 新建后投递；只有一个 aux → 直接复用；
+**有多个 aux → 浮层先展开目标选择，列出全部已有对话与"新建辅助对话"，用户选择后才
+投递**。已有目标按 runtimeId 精确匹配且必须属于当前父会话，失效选项不落到其他实例；
+辅助对话不设专属实例上限，"新建辅助对话"始终可点。选择已有或新建成功后都激活对应槽位。
+连点同一手势只建一个实例（`pendingCreations` 复用 + `appendConversationSelection` 判重）。
+入口缺失/新建未完成/引用超限各有一次用户可见提示（`lib/auxAsk.ts`）。aux 面板内的划词仍
+直接进本实例，不弹目标选择。
 
 **来源身份与本地定位**（P2-4/P2-5）：桶条目带 `sourceRuntimeId`（手势发生在哪个会话）。
 消息 `messageId`/字符区间只在该 runtime 里有意义，因此 aux 正文的选区恢复与索引徽标
@@ -252,10 +258,13 @@ router 存在，再谈复用与新建；router 不存在（父 `ChatView` 已卸
 `ChatTurnList` 已 expose 的 `locateSelection` / `editSelection`，否则动作在子组件 emit
 处中断。
 
-**浮层定位**（P2-1）：锚点仍是 `selectionEndRect`（多行取最后一行），翻转阈值 48px、
-间距 4px、左边距 8px、四个 document 级监听与控件内选区排除**全部不变**；**只有横向
-钳制**从写死的 168px 换成浮层**实测宽度**（`lib/selectionMenuPlacement.ts` 纯函数：
-左缘不早于 8px、右缘不超出视口）。1280px 视口右缘划词时双按钮整体在视口内。
+**浮层定位**（P2-1；TZD-129 复审补充实测高度）：锚点仍是 `selectionEndRect`
+（多行取最后一行），间距 4px、左边距 8px、四个 document 级监听与控件内选区排除不变；
+横向钳制使用浮层**实测宽度**（左缘不早于 8px、右缘不超出视口），纵向翻转使用
+**实测高度**。下侧空间不足且上侧可容纳时翻转；两侧都不足时钳制在视口内，目标选择
+列表另设 `100vh - 16px` 最大高度与纵向滚动，保证上下边缘处已有目标和新建均可操作；
+菜单内部滚动保持当前选择，外部内容滚动仍关闭菜单。1280px 视口右缘划词时双按钮整体在
+视口内；1000×600 视口底部三目标、1000×180 矮视口两处入口的真实滚轮均有浏览器回归。
 
 **`ProjectFilePreview` 的两个根**：模板是 `<section>` + 覆盖层浮层（fragment 下 Vue 3
 **不再自动继承 attrs**），因此显式 `defineOptions({ inheritAttrs: false })` 并把
@@ -265,13 +274,13 @@ router 存在，再谈复用与新建；router 不存在（父 `ChatView` 已卸
 **发送与清理同源**（`composables/useChatSendControl.ts`）：`contexts` 从
 `"shared" | "none"` 扩为 `"shared" | "aux" | "none"`；`"aux"` 读本桶、序列化仍走
 `serializeComposerPromptContexts`（`# userselect:` 契约不变），发送成功后**只清本桶**
-（与主会话的 clear 时机同源，含延迟发送）；`abort` 不清（文本可被 Esc 恢复）。关闭
+（与主会话的 clear 时机同源，含延迟发送）；`abort` 不清（文本可由停止按钮恢复）。关闭
 实例（`closeAux`）与迟到收尾（`settleLateAux`）都清本桶。
 
 验收用例：`tests/aux-selection-buckets.test.ts`（桶隔离/去重键/8000·8·16000/clear）、
 `tests/aux-send-control.test.ts`（prompt 组装含 `# userselect:`、只清本桶、批注不消费、
-abort 不清）、`tests/aux-selection-routing.test.ts`（入口优先 / 激活优先 / 复用 / 新建 /
-去重 / 清桶时机）、`tests/aux-selection-menu.test.ts`（浮层两模式与既有算法不变）、
+abort 不清）、`tests/aux-selection-routing.test.ts`（入口优先 / 单实例复用 / 多实例精确选择 / 新建 /
+失效目标 / 去重 / 清桶时机）、`tests/aux-selection-menu.test.ts`（浮层两模式、多实例选择与既有算法不变）、
 `tests/aux-selection-placement.test.ts`（实测宽度钳制 + 右缘 ≤ 视口 + 翻转阈值）、
 `tests/aux-selection-local.test.ts`（跨 runtime 不定位 / 同 runtime 可定位 / 文件来源可编辑）、
 `tests/aux-selection-entries.test.ts`（两处入口接线、`$attrs` 单根回归、摘要定位/编辑接线）。

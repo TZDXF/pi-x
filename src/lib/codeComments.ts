@@ -48,8 +48,17 @@ function fenceFor(text: string) {
   return fence
 }
 
-function lineLabel(start: number, end: number) {
+/**
+ * 行号区间标签（`10` / `2-5`）。prompt 的 `Lines:` 与气泡 chip 共用同一份格式：
+ * chip 里行号是**独立的后缀段**，不参与路径的截断（`ChatUserPrompt` / `ChatComposer`）。
+ */
+export function commentLineLabel(start: number, end: number) {
   return start === end ? String(start) : `${start}-${end}`
+}
+
+/** prompt/UI 共用的 `path:lines` 标签（气泡 chip 与 title 用它）。 */
+export function commentPathLabel(comment: { path: string; startLine: number; endLine: number }) {
+  return `${comment.path}:${commentLineLabel(comment.startLine, comment.endLine)}`
 }
 
 /**
@@ -81,7 +90,7 @@ export function formatCodeComment(draft: CodeCommentDraft, index: number): strin
     `## Comment ${index + 1}`,
     `File: ${draft.path}`,
     "Side: R",
-    `Lines: ${lineLabel(draft.startLine, draft.endLine)}`,
+    `Lines: ${commentLineLabel(draft.startLine, draft.endLine)}`,
     "Selected text:",
     fence,
     selected,
@@ -94,6 +103,14 @@ export function formatCodeComment(draft: CodeCommentDraft, index: number): strin
 export function buildCodeCommentsBlock(drafts: readonly CodeCommentDraft[]): string {
   if (!drafts.length) return ""
   return `# Code comments:\n\n${drafts.map((draft, index) => formatCodeComment(draft, index)).join("\n\n")}`
+}
+
+/**
+ * 引入 composer 的是可编辑正文，不是机器解析的上下文尾块：刻意不带
+ * `# Code comments:` 标题，后续正文及另行附上的 chip 不会被误并入此批注。
+ */
+export function formatCodeCommentForComposer(draft: CodeCommentDraft): string {
+  return formatCodeComment(draft, 0)
 }
 
 /** 把批注块追加到消息末尾；没有批注时只做 trim，不改变原文。 */
@@ -142,14 +159,32 @@ function readFencedText(lines: readonly string[], start: number): { text: string
 }
 
 /**
+ * 尾块标题的候选位置：必须是行首、前面是空行或消息开头，且标题后紧跟空行。
+ * 只按行形状列候选（不跟踪围栏）：草稿里未闭合的围栏不能把真正附加的尾块吞掉，
+ * 而选区/草稿里凑巧出现的同名标题会在解析阶段被否定。
+ */
+function codeCommentsCandidates(content: string): number[] {
+  const lines = content.split("\n")
+  const starts: number[] = []
+  let offset = 0
+  let boundary = true
+  for (let index = 0; index < lines.length; index++) {
+    const line = (lines[index] ?? "").replace(/\r$/, "")
+    if (boundary && /^# Code comments:[ \t]*$/.test(line) && !(lines[index + 1] ?? "").trim()) starts.push(offset)
+    boundary = !line.trim()
+    offset += (lines[index]?.length ?? 0) + 1
+  }
+  return starts
+}
+
+/**
  * 解析 prompt 尾部的 "# Code comments:" 块：按字段顺序读取，选区围栏内不识别条目头。
  * 普通批注只有「Comment 标题 + File 字段」才是下一条的边界；受保护批注完整读到闭合围栏。
- * 任一条目不能解析就原样返回整个块，避免剥离时隐藏损坏条目或未知内容。
+ * 任一条目不能解析就整块作废（返回 null），避免剥离时隐藏损坏条目或未知内容。
  */
-export function parsePromptCodeComments(content: string): ParsedPromptComments {
-  const unparsed = { visibleContent: content, comments: [] }
-  const blockMatch = /(?:^|\n\n)# Code comments:\s*\n\n([\s\S]*?)\s*$/.exec(content)
-  if (!blockMatch) return unparsed
+function parseCodeCommentsBlock(block: string): ParsedCodeComment[] | null {
+  const blockMatch = /^# Code comments:\s*\n\n([\s\S]*?)\s*$/.exec(block)
+  if (!blockMatch) return null
   // 保留正文行尾的 CR；只在读取结构字段时去掉它，避免改变 Windows 选区内容。
   const lines = blockMatch[1].split("\n")
   const lineAt = (index: number) => (lines[index] ?? "").replace(/\r$/, "")
@@ -169,23 +204,23 @@ export function parsePromptCodeComments(content: string): ParsedPromptComments {
     if (/^Side:/.test(lines[cursor] ?? "")) cursor++
     const linesMatch = /^Lines:[ \t]*(.+)$/.exec(lineAt(cursor++))
     const range = linesMatch ? parseLineRange(linesMatch[1]) : null
-    if (!fileMatch?.[1].trim() || !range || !/^Selected text:[ \t]*$/.test(lineAt(cursor++))) return unparsed
+    if (!fileMatch?.[1].trim() || !range || !/^Selected text:[ \t]*$/.test(lineAt(cursor++))) return null
     const selected = readFencedText(lines, cursor)
-    if (!selected) return unparsed
+    if (!selected) return null
     cursor = selected.nextLine
     skipBlankLines()
     const commentMatch = /^Comment:[ \t]*(.*)$/.exec(lineAt(cursor++))
-    if (!commentMatch) return unparsed
+    if (!commentMatch) return null
 
     let comment: string
     if (!commentMatch[1] && COMMENT_FENCE.test(lineAt(cursor))) {
       const body = readFencedText(lines, cursor)
-      if (!body) return unparsed
+      if (!body) return null
       comment = body.text
       cursor = body.nextLine
       skipBlankLines()
       // 围栏外的非结构文本不能被静默丢弃。
-      if (cursor < lines.length && !isItemStart(cursor)) return unparsed
+      if (cursor < lines.length && !isItemStart(cursor)) return null
     } else {
       const start = cursor
       while (cursor < lines.length && !isItemStart(cursor)) cursor++
@@ -200,6 +235,17 @@ export function parsePromptCodeComments(content: string): ParsedPromptComments {
       comment,
     })
   }
-  if (!comments.length) return unparsed
-  return { visibleContent: content.slice(0, blockMatch.index).trimEnd(), comments }
+  return comments.length ? comments : null
+}
+
+/**
+ * 从最早的候选标题开始试解析，取第一个能完整吃掉到消息末尾的候选：
+ * 正常发送时那正是真正追加的尾块；正文里凑巧同名的标题解析不过关而被绕过。
+ */
+export function parsePromptCodeComments(content: string): ParsedPromptComments {
+  for (const start of codeCommentsCandidates(content)) {
+    const comments = parseCodeCommentsBlock(content.slice(start))
+    if (comments) return { visibleContent: content.slice(0, start).trimEnd(), comments }
+  }
+  return { visibleContent: content, comments: [] }
 }

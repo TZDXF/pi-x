@@ -77,11 +77,28 @@ for (const locale of ["zh-CN", "en"]) {
       expect(rendered, `${key} is missing`).not.toBe(key)
     }
   })
+
+  // TZD-138：提问折叠按钮的文案，两个语言包必须同步。
+  test(`${locale}: prompt collapse toggle keys exist`, () => {
+    const zh = locale === "zh-CN"
+    expect(i18n.global.t("chat.expandPrompt")).toBe(zh ? "展开完整提问" : "Show the full prompt")
+    expect(i18n.global.t("chat.collapsePrompt")).toBe(zh ? "收起提问" : "Collapse prompt")
+    const collapse = readFileSync(new URL("../src/components/chat/CollapsiblePromptText.vue", import.meta.url), "utf8")
+    for (const key of ["chat.expandPrompt", "chat.collapsePrompt"])
+      expect(collapse, `${key} is not used`).toContain(`t("${key}")`)
+  })
 }
 
 for (const locale of ["zh-CN", "en"]) {
   const messages = await loadLocale(locale)
   const i18n = createI18n({ legacy: false, locale, fallbackLocale: false, messages: { [locale]: messages } })
+
+  // 快捷键页把停止动作保留为「未绑定」（TZD-134 只移除默认 Esc），文案需中英同步。
+  test(`${locale}: stop action copy is restored and an unbound label exists`, () => {
+    expect(i18n.global.t("shortcuts.actions.stop")).toBe(locale === "en" ? "Stop generating" : "停止生成")
+    expect(i18n.global.t("settings.shortcutStop")).toBe(locale === "en" ? "Stop" : "停止生成")
+    expect(i18n.global.t("shortcuts.unbound")).toBe(locale === "en" ? "Not bound" : "未绑定")
+  })
 
   // 内置插件页新增的 pi 内置扩展说明,两个语言包必须同步。
   test(`${locale}: built-in packages tab explains pi's own builtin extensions`, () => {

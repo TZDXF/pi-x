@@ -6,10 +6,9 @@ import ts from "typescript"
 // runs in plain node without the @/ alias.
 const source = readFileSync(new URL("../src/lib/mcpConfig.ts", import.meta.url), "utf8")
 const js = ts.transpile(source, { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 })
-const mcpConfig = await import(
-  `data:text/javascript;base64,${Buffer.from(js).toString("base64")}`
-)
-const { validateMcpJson, mcpConfigTemplate, mcpStateLabelKey, MCP_SERVER_STATES } = mcpConfig
+const mcpConfig = await import(`data:text/javascript;base64,${Buffer.from(js).toString("base64")}`)
+const { validateMcpJson, mcpConfigTemplate, mcpStateLabelKey, MCP_SERVER_STATES, MCP_SCHEMA_URL, MCP_PROTOCOLS } =
+  mcpConfig
 
 test("valid mcp.json documents pass validation", () => {
   const valid = validateMcpJson('{ "mcpServers": { "fs": { "command": "npx" } } }')
@@ -66,9 +65,19 @@ test("mcpServers must be an object when present", () => {
   if (!invalid.ok) expect(invalid.error.kind).toBe("mcpServers")
 })
 
-test("template is a valid minimal document", () => {
-  const valid = validateMcpJson(mcpConfigTemplate())
+test("template is a valid document with pi 1.8's official schema", () => {
+  const text = mcpConfigTemplate()
+  const valid = validateMcpJson(text)
   expect(valid.ok).toBe(true)
+  expect(JSON.parse(text)).toEqual({
+    $schema: "https://pi.dev/schemas/mcp.schema.json",
+    mcpServers: {},
+  })
+  expect(MCP_SCHEMA_URL).toBe("https://pi.dev/schemas/mcp.schema.json")
+})
+
+test("protocol modes match pi 1.8", () => {
+  expect([...MCP_PROTOCOLS]).toEqual(["auto", "2026-07-28"])
 })
 
 test("known server states map to i18n keys without raw value", () => {
@@ -110,7 +119,14 @@ test("entry transport is inferred from shape and type field", () => {
 })
 
 test("form round trip preserves unknown def fields", () => {
-  const def = { command: "npx", args: ["-y", "pkg"], env: { A: "1" }, timeout: 30, exposure: "direct" }
+  const def = {
+    command: "npx",
+    args: ["-y", "pkg"],
+    env: { A: "1" },
+    timeout: 30,
+    exposure: "direct",
+    protocol: "auto",
+  }
   const form = mcpFormFromDef(def)
   expect(form.transport).toBe("stdio")
   const next = applyMcpForm(def, { ...form, args: ["-y", "pkg2"] })
@@ -118,6 +134,35 @@ test("form round trip preserves unknown def fields", () => {
   expect(next.timeout).toBe(30)
   expect(next.exposure).toBe("direct")
   expect(next.env).toEqual({ A: "1" })
+  expect(next.protocol).toBe("auto")
+})
+
+test("form protocol defaults to auto, can force 2026-07-28, and preserves other fields", () => {
+  expect(mcpFormFromDef({ command: "npx" }).protocol).toBe("auto")
+  expect(mcpFormFromDef({ command: "npx", protocol: "auto" }).protocol).toBe("auto")
+  expect(mcpFormFromDef({ command: "npx", protocol: "2026-07-28" }).protocol).toBe("2026-07-28")
+
+  const base = { command: "npx", timeout: 30, oauth: { clientId: "x" } }
+  const forced = applyMcpForm(base, { ...mcpFormFromDef(base), protocol: "2026-07-28" })
+  expect(forced.protocol).toBe("2026-07-28")
+  expect(forced.timeout).toBe(30)
+  expect(forced.oauth).toEqual({ clientId: "x" })
+
+  // Auto is Pi's default when the key is absent; an explicit auto is kept.
+  const absent = applyMcpForm({ command: "npx" }, mcpFormFromDef({ command: "npx" }))
+  expect(absent).not.toHaveProperty("protocol")
+  const explicitAuto = applyMcpForm(
+    { command: "npx", protocol: "auto" },
+    mcpFormFromDef({ command: "npx", protocol: "auto" }),
+  )
+  expect(explicitAuto.protocol).toBe("auto")
+
+  // Pi 1.8 rejects historical modes; the form drops them instead of preserving them.
+  const invalid = applyMcpForm(
+    { command: "npx", protocol: "2024-11-05" },
+    mcpFormFromDef({ command: "npx", protocol: "2024-11-05" }),
+  )
+  expect(invalid).not.toHaveProperty("protocol")
 })
 
 test("applyMcpForm switches transports without leaving stale keys", () => {
@@ -178,9 +223,11 @@ test("parseMcpEntryJson accepts the supported paste shapes", () => {
     name: "web",
     def: { url: "https://x" },
   })
-  expect(
-    parseMcpEntryJson('{"mcpServers":{"a":{"command":"npx"}}}', "fallback"),
-  ).toEqual({ ok: true, name: "a", def: { command: "npx" } })
+  expect(parseMcpEntryJson('{"mcpServers":{"a":{"command":"npx"}}}', "fallback")).toEqual({
+    ok: true,
+    name: "a",
+    def: { command: "npx" },
+  })
   // def.name fills in a blank name from the bare definition.
   expect(parseMcpEntryJson('{"name":"a","command":"npx"}', "")).toMatchObject({ name: "a" })
 })
@@ -189,21 +236,15 @@ test("parseMcpEntryJson rejects ambiguous or broken input", () => {
   expect(parseMcpEntryJson("{", "fs").error).toBe("invalidJson")
   expect(parseMcpEntryJson("[]", "fs").error).toBe("notAnObject")
   expect(parseMcpEntryJson("{}", "fs").error).toBe("noEntry")
-  expect(parseMcpEntryJson('{"a":{"command":"npx"},"b":{"command":"npx"}}', "fs").error).toBe(
-    "noEntry",
-  )
-  expect(parseMcpEntryJson('{"mcpServers":{"a":{"command":"npx"},"b":{"url":"https://x"}}}', "").error).toBe(
-    "noEntry",
-  )
+  expect(parseMcpEntryJson('{"a":{"command":"npx"},"b":{"command":"npx"}}', "fs").error).toBe("noEntry")
+  expect(parseMcpEntryJson('{"mcpServers":{"a":{"command":"npx"},"b":{"url":"https://x"}}}', "").error).toBe("noEntry")
 })
 
 test("server entries are listed in document order", () => {
-  const valid = validateMcpJson(
-    '{"mcpServers":{"fs":{"command":"npx"},"web":{"url":"https://x/mcp"}}}',
-  )
+  const valid = validateMcpJson('{"mcpServers":{"fs":{"command":"npx"},"web":{"url":"https://x/mcp"}}}')
   expect(valid.ok).toBe(true)
   if (valid.ok) {
     const entries = mcpServerEntries(valid.value)
-    expect(entries.map((e) => e.name)).toEqual(["fs", "web"])
+    expect(entries.map(e => e.name)).toEqual(["fs", "web"])
   }
 })

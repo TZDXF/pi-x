@@ -56,9 +56,60 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const readline = require('node:readline');
-const project = process.argv[1];
-const root = path.join(os.homedir(), '.pi', 'agent', 'sessions');
+const { fileURLToPath } = require('node:url');
+const project = process.argv[1] || '';
 const emit = (key, value) => console.log(key + '=' + value);
+
+function expandPath(value) {
+  if (value.startsWith('file://')) {
+    try { return fileURLToPath(value); } catch { return null; }
+  }
+  if (value === '~') return os.homedir();
+  if (value.startsWith('~/') || value.startsWith('~\\')) {
+    return path.join(os.homedir(), value.slice(2));
+  }
+  return value;
+}
+
+function resolveDir(value, cwd) {
+  const expanded = expandPath(value);
+  if (expanded === null) return null;
+  if (path.isAbsolute(expanded)) return path.resolve(expanded);
+  return cwd ? path.resolve(cwd, expanded) : null;
+}
+
+function realDirectory(value) {
+  try {
+    const resolved = fs.realpathSync(value);
+    return fs.statSync(resolved).isDirectory() ? resolved : null;
+  } catch { return null; }
+}
+
+function readSessionDir(file) {
+  try {
+    const config = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    return typeof config?.sessionDir === 'string' ? config.sessionDir : null;
+  } catch { return null; }
+}
+
+function agentDirectory(cwd) {
+  const env = process.env.PI_CODING_AGENT_DIR;
+  const value = env && env.length > 0 ? env : path.join(os.homedir(), '.pi', 'agent');
+  const expanded = expandPath(value);
+  if (expanded === null) return path.join(os.homedir(), '.pi', 'agent');
+  return path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(cwd || process.cwd(), expanded);
+}
+
+// Pi precedence: PI_CODING_AGENT_SESSION_DIR, project .pi/settings.json, then global settings.
+function customSessionDir(cwd, agentDir) {
+  const env = process.env.PI_CODING_AGENT_SESSION_DIR;
+  let value = env && env.length > 0 ? env : null;
+  if (value === null && cwd) value = readSessionDir(path.join(cwd, '.pi', 'settings.json'));
+  if (value === null) value = readSessionDir(path.join(agentDir, 'settings.json'));
+  if (value === null || value === '') return null;
+  return resolveDir(value, cwd);
+}
+
 async function scan() {
   let physical;
   try {
@@ -69,8 +120,11 @@ async function scan() {
     return;
   }
   emit('PIX_SESSION_CWD', physical);
-  const records = [];
-  const buffer = Buffer.alloc(8192);
+  const agentDir = agentDirectory(physical);
+  const defaultRoot = realDirectory(path.join(agentDir, 'sessions'));
+  const customRoot = realDirectory(customSessionDir(physical, agentDir));
+  const files = new Set();
+  // Default store keeps Pi's per-project grouping and existing recursive scan.
   function walk(dir) {
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
@@ -78,21 +132,35 @@ async function scan() {
     for (const entry of entries) {
       const file = path.join(dir, entry.name);
       if (entry.isDirectory()) { walk(file); continue; }
-      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
-      let fd;
-      try {
-        fd = fs.openSync(file, 'r');
-        const size = fs.readSync(fd, buffer, 0, buffer.length, 0);
-        const header = JSON.parse(buffer.toString('utf8', 0, size).split('\n', 1)[0]);
-        if (header?.type !== 'session' ||
-            (header.cwd !== project && header.cwd !== physical)) continue;
-        const mtime = Math.max(0, Math.floor(fs.fstatSync(fd).mtimeMs / 1000));
-        records.push({ file, mtime, header });
-      } catch { /* 损坏、删除或不可读的单个文件不影响其余会话。 */ }
-      finally { if (fd !== undefined) fs.closeSync(fd); }
+      if (entry.isFile() && entry.name.endsWith('.jsonl')) files.add(file);
     }
   }
-  walk(root);
+  // An explicit sessionDir is flat: only files directly inside it.
+  function walkFlat(dir) {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
+    catch { return; }
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.endsWith('.jsonl')) files.add(path.join(dir, entry.name));
+    }
+  }
+  if (defaultRoot) walk(defaultRoot);
+  if (customRoot && customRoot !== defaultRoot) walkFlat(customRoot);
+  const records = [];
+  const buffer = Buffer.alloc(8192);
+  for (const file of files) {
+    let fd;
+    try {
+      fd = fs.openSync(file, 'r');
+      const size = fs.readSync(fd, buffer, 0, buffer.length, 0);
+      const header = JSON.parse(buffer.toString('utf8', 0, size).split('\n', 1)[0]);
+      if (header?.type !== 'session' ||
+          (header.cwd !== project && header.cwd !== physical)) continue;
+      const mtime = Math.max(0, Math.floor(fs.fstatSync(fd).mtimeMs / 1000));
+      records.push({ file, mtime, header });
+    } catch { /* 损坏、删除或不可读的单个文件不影响其余会话。 */ }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+  }
   records.sort((a, b) => b.mtime - a.mtime ||
     Buffer.compare(Buffer.from(a.file), Buffer.from(b.file)));
   for (const record of records.slice(0, 50)) {
@@ -145,6 +213,53 @@ async function scan() {
 scan().catch(() => {
   console.log('PIX_SESSIONS_ERROR=远端会话扫描失败');
 });
+"#;
+
+/// 远程 spawn 前的 custom sessionDir 解析（只读 settings，不落盘）。
+/// 输出空的绝对路径表示未配置 custom sessionDir；此时不追加 `--session-dir`，
+/// 保持 Pi 默认的按项目分组目录。相对设置按 Pi 的实际 launch cwd 解析；
+/// `PI_CODING_AGENT_SESSION_DIR` 展开 `~`/`file://`，项目设置优先于全局。
+pub(crate) const SESSION_DIR_RESOLVER_SCRIPT: &str = r#"
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { fileURLToPath } = require('node:url');
+const cwd = process.cwd();
+function expandPath(value) {
+  if (value.startsWith('file://')) {
+    try { return fileURLToPath(value); } catch { return null; }
+  }
+  if (value === '~') return os.homedir();
+  if (value.startsWith('~/') || value.startsWith('~\\')) return path.join(os.homedir(), value.slice(2));
+  return value;
+}
+function resolveDir(value) {
+  const expanded = expandPath(value);
+  if (expanded === null) return null;
+  return path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(cwd, expanded);
+}
+function readSessionDir(file) {
+  try {
+    const config = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    return typeof config?.sessionDir === 'string' ? config.sessionDir : null;
+  } catch { return null; }
+}
+const envAgent = process.env.PI_CODING_AGENT_DIR;
+const agentDir = (envAgent && envAgent.length > 0 ? resolveDir(envAgent) : null) ||
+  path.join(os.homedir(), '.pi', 'agent');
+let value = process.env.PI_CODING_AGENT_SESSION_DIR;
+if (!(value && value.length > 0)) value = null;
+if (value === null) value = readSessionDir(path.join(cwd, '.pi', 'settings.json'));
+if (value === null) value = readSessionDir(path.join(agentDir, 'settings.json'));
+if (value !== null && value !== '') {
+  const dir = resolveDir(value);
+  if (dir !== null) {
+    try {
+      const physical = fs.realpathSync(dir);
+      if (fs.statSync(physical).isDirectory()) console.log(physical);
+    } catch { console.log(dir); /* 目录尚未创建：传绝对路径，由 Pi 创建。 */ }
+  }
+}
 "#;
 
 /// 远程信任上传脚本（契约 P2 §4.1）：pi_data.mjs 内容走 ssh stdin、同目录临时
@@ -225,10 +340,12 @@ pub fn build_sessions_script(project_path: &str) -> String {
 
 /// Full-text search is global for the remote endpoint; the frontend maps each
 /// result's cwd back to a remote project URI. Query travels only as an argv.
-pub fn build_session_search_script(query: &str) -> String {
+/// The project path supplies Pi's launch cwd for resolving custom sessionDirs.
+pub fn build_session_search_script(project_path: &str, query: &str) -> String {
     format!(
-        "command -v node >/dev/null 2>&1 || {{ echo 'PIX_SESSION_SEARCH_ERROR=远端未安装 Node.js，无法搜索会话'; exit 0; }}\nnode -e {} -- {}",
+        "command -v node >/dev/null 2>&1 || {{ echo 'PIX_SESSION_SEARCH_ERROR=远端未安装 Node.js，无法搜索会话'; exit 0; }}\nnode -e {} -- {} {}",
         posix_quote(include_str!("../../resources/session_search.cjs")),
+        posix_quote(project_path),
         posix_quote(query)
     )
 }
@@ -244,6 +361,8 @@ pub(crate) fn build_session_snapshot_script() -> String {
 /// 远程 spawn payload（契约 §3.5 精确文本）：
 /// `$$` 在 `exec` 前取 shell pid，`exec` 后即 pi 的 pid，写 stderr；
 /// `--session` 与 extra args 逐项单引号包裹（P1 远程 extra args 恒为空）。
+/// custom sessionDir 先用只读 Node resolver 从实际 launch cwd 解析为绝对路径，
+/// 仅在存在时作为独立 `--session-dir` 参数追加，避免 RPC 返回相对 sessionFile。
 pub fn build_spawn_payload(
     project_path: &str,
     session_file: Option<&str>,
@@ -259,8 +378,13 @@ pub fn build_spawn_payload(
          \tPI_BIN=\"$HOME/.pix/pi/bin/pi\"\n\
          \t[ -x \"$PI_BIN\" ] || exit {EXIT_CODE_PI_MISSING}\n\
          fi\n\
-         exec \"$PI_BIN\" --mode rpc",
-        posix_quote(project_path)
+         PIX_SESSION_DIR=\n\
+         if command -v node >/dev/null 2>&1; then\n\
+         \tPIX_SESSION_DIR=$(node -e {} 2>/dev/null)\n\
+         fi\n\
+         exec \"$PI_BIN\" --mode rpc ${{PIX_SESSION_DIR:+--session-dir \"$PIX_SESSION_DIR\"}}",
+        posix_quote(project_path),
+        posix_quote(SESSION_DIR_RESOLVER_SCRIPT)
     );
     if let Some(session) = session_file {
         script.push_str(" --session ");
@@ -277,6 +401,42 @@ pub fn build_spawn_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_script_carries_offset_and_limit_only_when_given() {
+        // 其它 op 的 argv 必须与改动前逐字一致；CSV 分支只多出 offset/limit。
+        let argv = |script: &str| -> String {
+            let marker = "' -- '";
+            script
+                .rsplit(marker)
+                .next()
+                .unwrap()
+                .trim_end_matches('\'')
+                .to_string()
+        };
+        let plain = build_files_script("/home/dev/work", "a.csv", "preview", None);
+        assert_eq!(
+            argv(&plain),
+            serde_json::json!({"project": "/home/dev/work", "path": "a.csv", "op": "preview"})
+                .to_string()
+        );
+        let csv = build_files_script(
+            "/home/dev/work",
+            "a.csv",
+            "csv",
+            Some(serde_json::json!({ "offset": 500, "limit": 500 })),
+        );
+        let payload: serde_json::Value = serde_json::from_str(&argv(&csv)).unwrap();
+        assert_eq!(payload["op"], "csv");
+        assert_eq!(payload["offset"], 500);
+        assert_eq!(payload["limit"], 500);
+        assert_eq!(payload["project"], "/home/dev/work");
+        // 路径仍是单引号包裹的 argv，不进入 JavaScript 源码。
+        assert!(
+            csv.contains("-- '"),
+            "arguments stay an argv, not source text"
+        );
+    }
 
     #[test]
     fn posix_quote_wraps_and_escapes_single_quotes() {
@@ -312,30 +472,26 @@ mod tests {
             Some("/home/dev/.pi/sessions/s.jsonl"),
             &[],
         );
-        assert_eq!(
-            payload,
-            "cd '/home/dev/proj' || exit 90\n\
-             echo \"PIX_PI_PID=$$\" >&2\n\
-             PI_BIN=$(command -v pi 2>/dev/null)\n\
-             if [ -z \"$PI_BIN\" ]; then\n\
-             \tPI_BIN=\"$HOME/.pix/pi/bin/pi\"\n\
-             \t[ -x \"$PI_BIN\" ] || exit 92\n\
-             fi\n\
-             exec \"$PI_BIN\" --mode rpc --session '/home/dev/.pi/sessions/s.jsonl'\n"
-        );
+        assert!(payload.starts_with("cd '/home/dev/proj' || exit 90\n"));
+        // $$ 必须在 exec 前写入 stderr，pid 协议保持不变。
+        assert!(payload.contains("echo \"PIX_PI_PID=$$\" >&2\n"));
+        assert!(payload.contains("PI_BIN=$(command -v pi 2>/dev/null)\n"));
+        assert!(payload.contains("\t[ -x \"$PI_BIN\" ] || exit 92\n"));
+        // custom sessionDir 只在解析出绝对路径时作为独立参数传入。
+        assert!(payload.contains(&format!(
+            "PIX_SESSION_DIR=$(node -e {} 2>/dev/null)\n",
+            posix_quote(SESSION_DIR_RESOLVER_SCRIPT)
+        )));
+        assert!(payload.contains(
+            "exec \"$PI_BIN\" --mode rpc ${PIX_SESSION_DIR:+--session-dir \"$PIX_SESSION_DIR\"}"
+        ));
+        assert!(payload.ends_with(" --session '/home/dev/.pi/sessions/s.jsonl'\n"));
         // 无 --session 时不追加该参数。
         let bare = build_spawn_payload("/a", None, &[]);
-        assert_eq!(
-            bare,
-            "cd '/a' || exit 90\n\
-             echo \"PIX_PI_PID=$$\" >&2\n\
-             PI_BIN=$(command -v pi 2>/dev/null)\n\
-             if [ -z \"$PI_BIN\" ]; then\n\
-             \tPI_BIN=\"$HOME/.pix/pi/bin/pi\"\n\
-             \t[ -x \"$PI_BIN\" ] || exit 92\n\
-             fi\n\
-             exec \"$PI_BIN\" --mode rpc\n"
-        );
+        assert!(bare.starts_with("cd '/a' || exit 90\n"));
+        assert!(bare.ends_with(
+            "exec \"$PI_BIN\" --mode rpc ${PIX_SESSION_DIR:+--session-dir \"$PIX_SESSION_DIR\"}\n"
+        ));
     }
 
     #[test]
@@ -384,6 +540,10 @@ mod tests {
         assert!(SESSIONS_NODE_SCRIPT.contains("scanned > 16 * 1024 * 1024"));
         assert!(SESSIONS_NODE_SCRIPT.contains("parents.get(id)"));
         assert!(SESSIONS_NODE_SCRIPT.contains("JSON.stringify(preview)"));
+        // Pi 1.8 custom sessionDir：env/project/global 优先级与扁平扫描。
+        assert!(SESSIONS_NODE_SCRIPT.contains("PI_CODING_AGENT_SESSION_DIR"));
+        assert!(SESSIONS_NODE_SCRIPT.contains("PI_CODING_AGENT_DIR"));
+        assert!(SESSIONS_NODE_SCRIPT.contains("walkFlat(customRoot)"));
         assert!(!script.contains("grep"));
         // 脚本中不得再残留占位符。
         assert!(!script.contains("<PROJECT>"));
@@ -391,6 +551,15 @@ mod tests {
         let decoded =
             String::from_utf8(BASE64_STANDARD.decode(encode_payload(&script)).unwrap()).unwrap();
         assert_eq!(decoded, script);
+    }
+
+    #[test]
+    fn session_search_script_passes_project_and_query_as_argv() {
+        let script = build_session_search_script("/home/d'v", "it's");
+        assert!(script.ends_with(" -- '/home/d'\\''v' 'it'\\''s'"));
+        // 项目路径与查询都不进入 JavaScript 源码。
+        assert!(script.contains("PIX_SESSION_SEARCH_DONE"));
+        assert!(script.contains("PI_CODING_AGENT_SESSION_DIR"));
     }
 
     #[test]
@@ -426,13 +595,81 @@ mod tests {
             assert_eq!(decoded, *script);
         }
     }
+
+    // spawn resolver 必须从实际 launch cwd 解析相对 sessionDir，并输出绝对路径。
+    #[cfg(unix)]
+    #[test]
+    fn session_dir_resolver_returns_absolute_path_from_launch_cwd() {
+        use std::fs;
+        use std::process::Command;
+
+        let home =
+            std::env::temp_dir().join(format!("pix-spawn-session-dir-{}", uuid::Uuid::new_v4()));
+        let project = home.join("project");
+        fs::create_dir_all(project.join(".pi")).unwrap();
+        fs::create_dir(project.join("custom")).unwrap();
+        fs::write(
+            project.join(".pi/settings.json"),
+            r#"{"sessionDir":"custom"}"#,
+        )
+        .unwrap();
+        let physical = fs::canonicalize(&project).unwrap();
+        let output = Command::new("node")
+            .arg("-e")
+            .arg(SESSION_DIR_RESOLVER_SCRIPT)
+            .current_dir(&physical)
+            .env("HOME", &home)
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("PI_CODING_AGENT_SESSION_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let resolved = String::from_utf8(output.stdout).unwrap();
+        let custom = physical.join("custom");
+        assert_eq!(resolved.trim(), custom.to_str().unwrap());
+        // 首次启动时 custom 目录尚不存在，也必须传绝对路径让 Pi 创建。
+        fs::remove_dir(&custom).unwrap();
+        let output = Command::new("node")
+            .arg("-e")
+            .arg(SESSION_DIR_RESOLVER_SCRIPT)
+            .current_dir(&physical)
+            .env("HOME", &home)
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("PI_CODING_AGENT_SESSION_DIR")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            custom.to_str().unwrap()
+        );
+        fs::remove_dir_all(&home).unwrap();
+    }
 }
 
 /// File arguments are JSON encoded and shell quoted, never interpolated into JavaScript.
-pub fn build_files_script(project: &str, path: &str, op: &str) -> String {
+pub fn build_files_script(
+    project: &str,
+    path: &str,
+    op: &str,
+    extra: Option<serde_json::Value>,
+) -> String {
+    let mut payload = serde_json::json!({ "project": project, "path": path, "op": op });
+    // Only the CSV reader passes extra fields (offset/limit); every other op
+    // keeps the original payload shape byte for byte.
+    if let (Some(extras), Some(object)) = (
+        extra.and_then(|value| value.as_object().cloned()),
+        payload.as_object_mut(),
+    ) {
+        object.extend(extras);
+    }
     format!(
         "node --input-type=module --eval {} -- {}",
         posix_quote(include_str!("../../resources/remote_files.mjs")),
-        posix_quote(&serde_json::json!({ "project": project, "path": path, "op": op }).to_string())
+        posix_quote(&payload.to_string())
     )
 }

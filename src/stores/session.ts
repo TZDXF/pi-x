@@ -499,6 +499,15 @@ export const createSessionStore = (runtimeId = "default") =>
         const rewound = await rpcRequest({ type: "rewind_prompt", sessionFile: file })
         assertCurrent()
         if (!rewound.success) throw new Error(rewound.error ?? i18n.global.t("chat.editStopFailed"))
+        // The rewind dropped the switches made while the edit was open, and pi
+        // reloads the log through `switch_session`, deriving the model and thinking
+        // level from the branch it ends on (the backend re-records them there).
+        // Re-read the reloaded state so the picker and the next answer agree, and so
+        // a fallback pi had to apply is visible instead of masked by the old pick
+        // (TZD-146). The log is already rewritten here: a failed re-read must not
+        // abandon the edit, refreshState is best-effort like every other refresh.
+        await refreshState().catch(error => pixLog(`[perf] state after rewind failed: ${error}`, runtimeId))
+        assertCurrent()
         const replaceIndex = entries.value.findIndex(entry => entry.id === original.id)
         if (replaceIndex < 0) throw new Error(i18n.global.t("chat.editSessionChanged"))
         const removed = entries.value.splice(replaceIndex)
@@ -519,7 +528,9 @@ export const createSessionStore = (runtimeId = "default") =>
         // Late completion/rejection of the interrupted prompt cannot mark the new
         // run failed or clear its streaming state.
         version = ++conversationVersion
-        state.value = idle.data
+        // The refresh above already published pi's authoritative state; the
+        // pre-rewind snapshot must not overwrite it with the lost selection.
+        if (!state.value) state.value = idle.data
         isStreaming.value = false
         isCompacting.value = false
         partialBlocks.value = null
@@ -601,7 +612,7 @@ export const createSessionStore = (runtimeId = "default") =>
       }
     }
 
-    /** Esc: take back queued messages, then abort. Returns text to restore. */
+    /** Stop button: take back queued messages, then abort. Returns text to restore. */
     async function abortAndRestore(): Promise<string> {
       flow.stopping = true
       flow.queuePaused = true
@@ -716,10 +727,18 @@ export const createSessionStore = (runtimeId = "default") =>
       await refreshState()
     }
 
-    /** abort_retry: cancel the pending retry delay and stop retrying; pi
-     *  reports the cancellation through auto_retry_end(success:false). */
+    /** Stop the automatic retry the conversation banner advertises.
+     *
+     *  `abort_retry` alone is not enough: pi only cancels its pending backoff
+     *  delay, and once the retried request is in flight the abort controller
+     *  has already been released (the `finally` in `_prepareRetry`), so the
+     *  command answers `success` while pi keeps consuming the remaining
+     *  attempts — the banner stays and nothing stops. `abort` cancels the delay
+     *  as well (pi's `AgentSession.abort()` calls `abortRetry()` first), also
+     *  aborts the in-flight request, and settles the run as aborted instead of
+     *  failed, so a user-initiated stop leaves no error bubble or notification. */
     async function abortRetry() {
-      const result = await rpcRequest({ type: "abort_retry" })
+      const result = await rpcRequest({ type: "abort" })
       if (!result.success) throw new Error(result.error || i18n.global.t("chat.errors.abortRetry"))
     }
 
@@ -737,6 +756,10 @@ export const createSessionStore = (runtimeId = "default") =>
         state.value = res.data
         sessionFile.value = res.data.sessionFile ?? null
         followUpMode.value = res.data.followUpMode ?? null
+      } else {
+        // A response-level failure resolves like a success; without this line a
+        // failed refresh would be silent for every caller that only awaits it.
+        pixLog(`[perf] get_state refresh failed: ${res.error ?? "no data"}`, runtimeId)
       }
     }
 

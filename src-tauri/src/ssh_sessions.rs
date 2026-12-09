@@ -1,10 +1,14 @@
 //! 远程项目会话列表（契约 `docs/plans/ssh-remote-p2-contracts.md` §2 与
 //! 多后端契约 §5.2）。
 //!
-//! 单次 exec 扫描远端 `~/.pi/agent/sessions/` 元数据（三后端同一脚本）：
-//! 远端脚本（[`ssh::payload::SESSIONS_SCRIPT`]）输出 `PIX_SESSION_*` 标签行
-//! 并以 `PIX_SESSIONS_DONE` 收尾，本模块解析为 [`crate::sessions::SessionMeta`]
-//! （前端类型零改动消费）。本地会话命令（`sessions.rs`）零改动。
+//! 单次 exec 扫描远端会话元数据（三后端同一脚本）：默认
+//! `PI_CODING_AGENT_DIR/sessions`（缺省 `~/.pi/agent/sessions`）保持 Pi 的
+//! 按项目分组与既有递归语义；Pi 1.8 的 custom `sessionDir`（env > 项目
+//! `.pi/settings.json` > 全局 settings）按 launch cwd 解析后只平铺扫描该目录，
+//! 与默认根合并去重。远端脚本（[`ssh::payload::SESSIONS_SCRIPT`]）输出
+//! `PIX_SESSION_*` 标签行并以 `PIX_SESSIONS_DONE` 收尾，本模块解析为
+//! [`crate::sessions::SessionMeta`]（前端类型零改动消费）。本地会话命令
+//! （`sessions.rs`）零改动。
 
 use std::time::Duration;
 
@@ -38,25 +42,27 @@ pub async fn ssh_sessions(
 }
 
 /// Search every session on the remote endpoint, not only the recent sessions
-/// loaded for the project used to resolve the connection.
+/// loaded for the project used to resolve the connection. The project path is
+/// only Pi's launch cwd for resolving a relative custom sessionDir.
 #[tauri::command]
 pub async fn ssh_session_search(
     project: String,
     ssh_connection_id: String,
     query: String,
 ) -> Result<Vec<SessionSearchHit>, String> {
-    let (_, connection) =
+    let (target, connection) =
         crate::commands::ssh::resolve_ssh_connection(&project, &ssh_connection_id)?;
-    scan_remote_session_search(&connection.to_remote_endpoint(), &query).await
+    scan_remote_session_search(&connection.to_remote_endpoint(), target.path(), &query).await
 }
 
 pub(crate) async fn scan_remote_session_search(
     endpoint: &RemoteEndpoint,
+    project_path: &str,
     query: &str,
 ) -> Result<Vec<SessionSearchHit>, String> {
     let output = remote_exec(
         endpoint,
-        &payload::build_session_search_script(query),
+        &payload::build_session_search_script(project_path, query),
         SESSION_SEARCH_EXEC_TIMEOUT,
     )
     .await
@@ -630,6 +636,372 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[cfg(unix)]
+    struct FixtureHome(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl FixtureHome {
+        fn new(prefix: &str) -> Self {
+            Self(std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4())))
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FixtureHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_session(file: &std::path::Path, cwd: &std::path::Path, id: &str, text: Option<&str>) {
+        use std::fs;
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut body = serde_json::json!({"type": "session", "cwd": cwd, "id": id}).to_string();
+        if let Some(text) = text {
+            body.push('\n');
+            body.push_str(
+                &serde_json::json!({"type": "message", "id": "m", "message": {"role": "user", "content": text}})
+                    .to_string(),
+            );
+        }
+        body.push('\n');
+        fs::write(file, body).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn run_fixture(
+        script: &str,
+        home: &std::path::Path,
+        envs: &[(&str, &str)],
+        stdin: Option<&str>,
+    ) -> std::process::Output {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .env("HOME", home)
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("PI_CODING_AGENT_SESSION_DIR")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        if stdin.is_some() {
+            command.stdin(Stdio::piped());
+        }
+        let mut child = command.spawn().expect("fixture script should spawn");
+        if let Some(input) = stdin {
+            let mut pipe = child.stdin.take().expect("fixture stdin should be piped");
+            pipe.write_all(input.as_bytes()).unwrap();
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_scan_honors_custom_session_dir_precedence_flat_scan_and_dedup() {
+        use std::fs;
+
+        let home = FixtureHome::new("pix-custom-session-dir");
+        let agent = home.path().join("agent");
+        let project = home.path().join("project");
+        fs::create_dir_all(project.join(".pi")).unwrap();
+        let physical_project = fs::canonicalize(&project).unwrap();
+        let legacy = agent.join("sessions/legacy/legacy.jsonl");
+        write_session(&legacy, &physical_project, "legacy", None);
+        let global_dir = home.path().join("global-sessions");
+        let global = global_dir.join("global.jsonl");
+        write_session(&global, &physical_project, "global", None);
+        fs::write(
+            agent.join("settings.json"),
+            r#"{"sessionDir":"../global-sessions"}"#,
+        )
+        .unwrap();
+        let custom = project.join("custom");
+        let direct = custom.join("direct.jsonl");
+        write_session(&direct, &physical_project, "direct", None);
+        let nested = custom.join("nested/ignored.jsonl");
+        write_session(&nested, &physical_project, "nested", None);
+        fs::write(
+            project.join(".pi/settings.json"),
+            r#"{"sessionDir":"custom"}"#,
+        )
+        .unwrap();
+        let project = physical_project.to_str().unwrap();
+        let agent = agent.to_str().unwrap();
+
+        // 项目 sessionDir 覆盖全局；custom 目录只平铺扫描顶层。
+        let stdout = String::from_utf8(
+            run_fixture(
+                &payload::build_sessions_script(project),
+                home.path(),
+                &[("PI_CODING_AGENT_DIR", agent)],
+                None,
+            )
+            .stdout,
+        )
+        .unwrap();
+        let mut ids: Vec<_> = parse_sessions_output(&stdout, project)
+            .unwrap()
+            .iter()
+            .map(|meta| meta.id.clone())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["direct", "legacy"]);
+        let direct = fs::canonicalize(direct).unwrap();
+        assert!(stdout.contains(&format!("PIX_SESSION_FILE={}", direct.display())));
+        assert!(!stdout.contains(&format!(
+            "PIX_SESSION_FILE={}",
+            fs::canonicalize(nested).unwrap().display()
+        )));
+        assert!(!stdout.contains(&format!(
+            "PIX_SESSION_FILE={}",
+            fs::canonicalize(global).unwrap().display()
+        )));
+
+        // 环境变量优先于项目设置；绝对路径直接采用。
+        let env_dir = home.path().join("env-sessions");
+        let env_file = env_dir.join("env.jsonl");
+        write_session(&env_file, &physical_project, "env", None);
+        let stdout = String::from_utf8(
+            run_fixture(
+                &payload::build_sessions_script(project),
+                home.path(),
+                &[
+                    ("PI_CODING_AGENT_DIR", agent),
+                    ("PI_CODING_AGENT_SESSION_DIR", env_dir.to_str().unwrap()),
+                ],
+                None,
+            )
+            .stdout,
+        )
+        .unwrap();
+        let mut ids: Vec<_> = parse_sessions_output(&stdout, project)
+            .unwrap()
+            .iter()
+            .map(|meta| meta.id.clone())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["env", "legacy"]);
+
+        // 相对环境路径按 launch cwd（项目物理路径）解析。
+        let relative_dir = physical_project.join("relative-env");
+        let relative = relative_dir.join("relative.jsonl");
+        write_session(&relative, &physical_project, "relative", None);
+        let stdout = String::from_utf8(
+            run_fixture(
+                &payload::build_sessions_script(project),
+                home.path(),
+                &[
+                    ("PI_CODING_AGENT_DIR", agent),
+                    ("PI_CODING_AGENT_SESSION_DIR", "relative-env"),
+                ],
+                None,
+            )
+            .stdout,
+        )
+        .unwrap();
+        let mut ids: Vec<_> = parse_sessions_output(&stdout, project)
+            .unwrap()
+            .iter()
+            .map(|meta| meta.id.clone())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["legacy", "relative"]);
+
+        // 默认递归扫描与 custom 平铺扫描重叠时按文件路径去重。
+        let nested_dir = agent_path(home.path()).join("sessions/nested");
+        let duplicate = nested_dir.join("duplicate.jsonl");
+        write_session(&duplicate, &physical_project, "duplicate", None);
+        let stdout = String::from_utf8(
+            run_fixture(
+                &payload::build_sessions_script(project),
+                home.path(),
+                &[
+                    ("PI_CODING_AGENT_DIR", agent),
+                    ("PI_CODING_AGENT_SESSION_DIR", nested_dir.to_str().unwrap()),
+                ],
+                None,
+            )
+            .stdout,
+        )
+        .unwrap();
+        let duplicate = fs::canonicalize(duplicate).unwrap();
+        assert_eq!(
+            stdout
+                .lines()
+                .filter(|line| *line == format!("PIX_SESSION_FILE={}", duplicate.display()))
+                .count(),
+            1
+        );
+        let mut ids: Vec<_> = parse_sessions_output(&stdout, project)
+            .unwrap()
+            .iter()
+            .map(|meta| meta.id.clone())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["duplicate", "legacy"]);
+    }
+
+    #[cfg(unix)]
+    fn agent_path(home: &std::path::Path) -> std::path::PathBuf {
+        home.join("agent")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_search_scans_custom_session_dir_flat_only() {
+        use std::fs;
+
+        let home = FixtureHome::new("pix-custom-session-search");
+        let agent = home.path().join("agent");
+        let project = home.path().join("project");
+        fs::create_dir_all(project.join(".pi")).unwrap();
+        let physical_project = fs::canonicalize(&project).unwrap();
+        let custom = project.join("custom");
+        let direct = custom.join("direct.jsonl");
+        write_session(
+            &direct,
+            &physical_project,
+            "direct",
+            Some("needle in direct"),
+        );
+        let nested = custom.join("nested/ignored.jsonl");
+        write_session(
+            &nested,
+            &physical_project,
+            "nested",
+            Some("needle in nested"),
+        );
+        fs::write(
+            project.join(".pi/settings.json"),
+            r#"{"sessionDir":"custom"}"#,
+        )
+        .unwrap();
+        let project = physical_project.to_str().unwrap();
+        let output = run_fixture(
+            &payload::build_session_search_script(project, "needle"),
+            home.path(),
+            &[("PI_CODING_AGENT_DIR", agent.to_str().unwrap())],
+            None,
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let hits = parse_session_search_output(&stdout).expect("DONE 应存在");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session.id, "direct");
+        assert_eq!(
+            hits[0].session.file,
+            fs::canonicalize(direct).unwrap().to_string_lossy()
+        );
+        assert!(!stdout.contains(fs::canonicalize(nested).unwrap().to_str().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_snapshot_authorizes_custom_session_dir_by_actual_cwd_and_stays_flat() {
+        use std::fs;
+
+        let home = FixtureHome::new("pix-custom-session-snapshot");
+        let project = home.path().join("project");
+        fs::create_dir_all(project.join(".pi")).unwrap();
+        let physical_project = fs::canonicalize(&project).unwrap();
+        let custom = project.join("custom");
+        let original = custom.join("original.jsonl");
+        write_session(&original, &physical_project, "original", Some("hello"));
+        fs::write(
+            project.join(".pi/settings.json"),
+            r#"{"sessionDir":"custom"}"#,
+        )
+        .unwrap();
+        let script = payload::build_session_snapshot_script();
+        let request = serde_json::json!({"op": "read", "file": original.to_str().unwrap()});
+        let output = run_fixture(&script, home.path(), &[], Some(&request.to_string()));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let response: Value = serde_json::from_str(
+            stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("PIX_SESSION_SNAPSHOT="))
+                .expect("snapshot 响应应存在"),
+        )
+        .unwrap();
+        assert_eq!(
+            response["content"].as_str(),
+            Some(fs::read_to_string(&original).unwrap().as_str())
+        );
+
+        // 同一 custom 目录的嵌套文件不获得授权。
+        let nested = custom.join("nested/rejected.jsonl");
+        write_session(&nested, &physical_project, "nested", None);
+        let request = serde_json::json!({"op": "read", "file": nested.to_str().unwrap()});
+        let output = run_fixture(&script, home.path(), &[], Some(&request.to_string()));
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid session path"));
+
+        // write 落在已授权的 custom 目录内，并写入 sidecar。
+        let request = serde_json::json!({
+            "op": "write",
+            "file": original.to_str().unwrap(),
+            "name": "copy.jsonl",
+            "content": "{\"type\":\"session\",\"id\":\"copy\"}\n",
+        });
+        let output = run_fixture(&script, home.path(), &[], Some(&request.to_string()));
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let response: Value = serde_json::from_str(
+            stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("PIX_SESSION_SNAPSHOT="))
+                .expect("snapshot 响应应存在"),
+        )
+        .unwrap();
+        let copy = custom.join("copy.jsonl");
+        assert_eq!(response["file"].as_str(), copy.to_str());
+        assert!(copy.is_file());
+        assert!(custom.join("copy.pix.json").is_file());
+
+        // 环境变量优先于项目设置，旧项目 custom 文件随之失去授权。
+        let env_dir = home.path().join("env-sessions");
+        let env_file = env_dir.join("env.jsonl");
+        write_session(&env_file, &physical_project, "env", None);
+        let request = serde_json::json!({"op": "read", "file": env_file.to_str().unwrap()});
+        let output = run_fixture(
+            &script,
+            home.path(),
+            &[("PI_CODING_AGENT_SESSION_DIR", env_dir.to_str().unwrap())],
+            Some(&request.to_string()),
+        );
+        assert!(output.status.success());
+        let request = serde_json::json!({"op": "read", "file": original.to_str().unwrap()});
+        let output = run_fixture(
+            &script,
+            home.path(),
+            &[("PI_CODING_AGENT_SESSION_DIR", env_dir.to_str().unwrap())],
+            Some(&request.to_string()),
+        );
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid session path"));
     }
 
     // ---- 实机集成测试（契约 P2 §6）：需 WSL 测试环境（wsl-test-env.md）。
