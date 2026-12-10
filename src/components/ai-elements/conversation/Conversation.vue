@@ -2,11 +2,10 @@
 import type { HTMLAttributes } from 'vue'
 import { cn } from '@/lib/utils'
 import { reactiveOmit } from '@vueuse/core'
-import { useStickToBottom } from 'vue-stick-to-bottom'
 import { nextTick, onBeforeUnmount, onMounted, provide, ref, watch, watchEffect } from 'vue'
+import { useConversationFollow } from '@/composables/useConversationFollow'
 import { ScrollAreaRoot, ScrollAreaViewport } from 'reka-ui'
 import { ScrollBar } from '@/components/ui/scroll-area'
-import { pinToBottom } from '@/lib/bottomPin'
 import { beginReveal, invalidateReveals, revealElement, waitForScrollSettle, type RevealRequest } from '@/lib/revealScroll'
 import {
   canScrollConversation,
@@ -121,18 +120,15 @@ const props = withDefaults(defineProps<Props>(), {
   anchor: 'none',
 })
 const delegatedProps = reactiveOmit(props, 'class', 'ariaLabel', 'anchor')
-const context = useStickToBottom(delegatedProps)
-const { scrollRef, contentRef } = context
+const follow = useConversationFollow(delegatedProps)
+const { scrollRef, contentRef, readingHistory } = follow
 const viewport = ref<InstanceType<typeof ScrollAreaViewport>>()
-let readingHistory = props.initial === false
 let lastScrollTop: number | undefined
 function releaseBottomLock() {
-  readingHistory = true
-  context.stopScroll()
+  follow.stopScroll()
 }
-function scrollToBottom(options?: Parameters<typeof context.scrollToBottom>[0]) {
-  readingHistory = false
-  return context.scrollToBottom(options)
+function scrollToBottom() {
+  return follow.scrollToBottom()
 }
 /**
  * Scroll to a message: **一笔**应用发起的滚动（TZD-135 的归因语义），外加 TZD-138 的
@@ -161,6 +157,9 @@ async function scrollToMessage(id: number, inherited?: RevealRequest, options: {
       // 虚拟行可能整行卸载，`virtual-reveal` 让它重挂；等一帧布局稳定再量位置。
       message.dispatchEvent(new Event('virtual-reveal'))
       await nextTick()
+      // 让同一 tick 内发起的新定位先取得身份：调用方（时间线/引用）可能在本次调用的
+      // 微任务里就点了另一个目标，本请求不能在它之前写一笔（TZD-138 旧请求不得写）。
+      await Promise.resolve()
       if (!request.isCurrent() || !message.isConnected) return false
       // **首轮滚动完全沿用 TZD-135 的单笔语义**：一次 `scrollTo`、一个归因终点，
       // 不做额外写入 —— 额外写入会产生多余的 scroll 事件并打断"抵达即结束归因"的判定。
@@ -225,14 +224,7 @@ async function settleScrollToMessage(id: number, inherited?: RevealRequest) {
   }
 }
 watchEffect(() => { scrollRef.value = viewport.value?.viewportElement ?? null })
-watch(() => ({ ...delegatedProps }), options => context.setOptions(options))
-// The library clears escapedFromLock when shrinking near the bottom. Keep the
-// user's reading intent authoritative so our instant resize pin cannot re-lock.
-// Run after its whole resize callback: isAtBottom also includes "near bottom",
-// so a synchronous watcher cannot observe the internal at-bottom change.
-watch(() => context.escapedFromLock.value, escaped => {
-  if (readingHistory && !escaped) context.stopScroll()
-})
+watch(() => ({ ...delegatedProps }), options => follow.setOptions(options))
 /**
  * Reka positions the scrollbar thumb by assigning `scrollTop` from its own
  * listeners: a `wheel` listener on `document`, and pointer handlers on the
@@ -502,28 +494,25 @@ function handleScroll(event: Event) {
       previous,
       scroll.scrollTop,
       scroll.scrollHeight - scroll.clientHeight,
-      readingHistory,
-    )) readingHistory = false
+      readingHistory.value,
+    )) readingHistory.value = false
   }
+  follow.noteScroll()
   emit('scroll', event)
 }
-// With resize="instant", pin scrollTop synchronously in the ResizeObserver
-// callback (after layout, before paint). The library defers its correction to
-// the next animation frame, which paints one frame per streaming chunk with a
-// stale scrollTop and makes the scrollbar bounce.
+// Pin scrollTop synchronously in the ResizeObserver callback (after layout,
+// before paint): the follow state decides whether this layout change may move
+// the reader, so a shrink clamp cannot re-arm following.
 watchEffect((onCleanup) => {
   const scroll = scrollRef.value
   const content = contentRef.value
-  if (!scroll || !content || props.resize !== 'instant') return
-  // A viewport resize can make the library escape after a layout clamp as well.
-  // Follow our reading intent, rather than that incidental library state.
-  const pin = () => pinToBottom(scroll, !readingHistory, false)
-  const observer = new ResizeObserver(pin)
+  if (!scroll || !content) return
+  const observer = new ResizeObserver(() => follow.handleResize())
   observer.observe(content)
   observer.observe(scroll)
   onCleanup(() => observer.disconnect())
 })
-provide(conversationKey, { ...context, scrollToBottom, stopScroll: releaseBottomLock, revealLock })
+provide(conversationKey, { ...follow, scrollToBottom, stopScroll: releaseBottomLock, revealLock })
 let stopObservingWrites: (() => void) | undefined
 watchEffect((onCleanup) => {
   const scroll = scrollRef.value
