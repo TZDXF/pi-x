@@ -102,7 +102,7 @@ pnpm run bench:rust -- --target-dir ../bench-out --skip-cold   # 只读复用已
 
 PiX 不捆绑 Pi，只使用用户已有的 npm 版 Pi（要求包含 `dist/core`，不另建数据目录、不绕过信任校验）。
 
-`pi_locate.rs` 的搜索顺序是：进程继承的 `PATH` → 登录 shell 的 `PATH`（`$SHELL -l -c`，2s 超时）→ 常见安装目录（`/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.npm-global/bin`、`~/.volta/bin`、`~/.asdf/shims`、nvm/fnm 的版本 bin 等）。原因：从 Finder/Dock 或安装包启动的应用只继承 `/usr/bin:/bin:/usr/sbin:/sbin`，而 `pnpm run dev:desktop` 继承当前 shell 的完整 `PATH`；此外 `dirs::executable_dir()` 在 macOS 返回 `None`，`/usr/local/bin` 与 `/opt/homebrew/bin` 不会被自动覆盖。
+`pi_locate.rs` 的搜索顺序是：进程继承的 `PATH` → 用户 shell 的 `PATH`（先 `$SHELL -l -i -c`，失败再退 `-l -c`；每次探测 2s 上限，只缓存这一探测结果）→ 常见安装目录（`/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.npm-global/bin`、`~/.volta/bin`、`~/.asdf/shims`、nvm/fnm 的版本 bin 等，每次调用重新扫描，运行中新装的 Pi 不需要重启）。原因：从 Finder/Dock 或安装包启动的应用只继承 `/usr/bin:/bin:/usr/sbin:/sbin`，而 `pnpm run dev:desktop` 继承当前 shell 的完整 `PATH`；此外 `dirs::executable_dir()` 在 macOS 返回 `None`，`/usr/local/bin` 与 `/opt/homebrew/bin` 不会被自动覆盖。之所以先试交互登录 shell：macOS 上 nvm、`npm config set prefix` 等通常写在 `.zshrc`，仅登录不交互的 shell 不读它。登录 shell 探测靠一行标记输出（`__pix_login_path__`）定位 `PATH`，profile 的前后输出不会干扰；仅 POSIX shell 的冒号分隔 `PATH` 有效，fish/tcsh/nu 等会退回 fallback 目录（nvm/Homebrew 等仍能命中）。
 
 定位成功后，`pi` 与 `node` 都以绝对路径或合并后的 `PATH` 启动，因此 npm 版 `pi` 的 `#!/usr/bin/env node` shebang 在最小 `PATH` 下也能解析。首次解析与 SDK 定位的结果各记一行诊断日志（`~/.pix/logs/YYYY-MM-DD.log`，`[pi]` 前缀）：
 

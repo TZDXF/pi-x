@@ -119,16 +119,40 @@ fn login_shell() -> Option<String> {
     Path::new(fallback).is_file().then(|| fallback.to_string())
 }
 
-/// `PATH` printed by `shell -l -c` (`-l` sources the profile, which is where
-/// nvm/fnm/asdf/Homebrew/npm prefixes are usually added).
+/// Marker printed in front of the `PATH`, so banners a profile prints before or
+/// after our `printf` cannot be mistaken for it.
+const PATH_MARKER: &str = "__pix_login_path__";
+
+/// `PATH` of the user's shell, which is what a desktop launch loses.
+///
+/// An interactive login shell is tried first: on macOS the entries people add
+/// (nvm, `npm config set prefix`, asdf, …) usually live in `.zshrc`, which a
+/// login-only shell never reads. Plain login is the fallback when an
+/// interactive shell is unusable (no tty, refuses to start, hangs).
 fn read_login_shell_path(shell: &str) -> Option<String> {
+    run_shell_probe(shell, &["-l", "-i"]).or_else(|| run_shell_probe(shell, &["-l"]))
+}
+
+/// Print the shell's `PATH` behind `PATH_MARKER`, with a hard time budget: a
+/// broken or slow profile must not keep the caller waiting.
+fn run_shell_probe(shell: &str, flags: &[&str]) -> Option<String> {
+    let script = format!("printf '{PATH_MARKER}%s\\n' \"$PATH\"");
     let mut child = std::process::Command::new(shell)
-        .args(["-l", "-c", "printf %s \"$PATH\""])
+        .args(flags)
+        .args(["-c", script.as_str()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    // Drain stdout while the shell runs: a profile that prints more than the
+    // pipe buffer would otherwise block until the timeout below.
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut raw = String::new();
+        let _ = stdout.read_to_string(&mut raw);
+        raw
+    });
     let deadline = Instant::now() + LOGIN_SHELL_TIMEOUT;
     loop {
         match child.try_wait() {
@@ -147,17 +171,23 @@ fn read_login_shell_path(shell: &str) -> Option<String> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let mut raw = String::new();
-    child.stdout.take()?.read_to_string(&mut raw).ok()?;
-    normalize_shell_path(&raw)
+    normalize_shell_path(&reader.join().ok()?)
 }
 
-/// Profiles may print banners on stdout; the `PATH` is the last non-empty line.
+/// Only the marked line is the `PATH`; other output is ignored. A probe that
+/// ends without one (non-POSIX shell, unusable profile) yields `None` so the
+/// caller keeps the fallback behaviour.
 fn normalize_shell_path(raw: &str) -> Option<String> {
-    let line = raw.lines().map(str::trim).rfind(|line| !line.is_empty())?;
-    line.split(':').any(|entry| entry.starts_with('/')).then(|| line.to_string())
+    let path = raw
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix(PATH_MARKER))?
+        .trim();
+    path.split(':').any(|entry| entry.starts_with('/')).then(|| path.to_string())
 }
 
+/// Cached: only the shell probe is expensive, and it cannot change while the
+/// app runs in a way that would add a new `pi`.
 fn login_shell_path() -> Option<String> {
     static CACHE: OnceLock<Option<String>> = OnceLock::new();
     if cfg!(windows) {
@@ -168,9 +198,31 @@ fn login_shell_path() -> Option<String> {
         .clone()
 }
 
-/// Versioned Node bin dirs of nvm/fnm, newest directory first (best effort:
-/// version names sort lexicographically). npm's global bin sits next to the
-/// `node` binary of whichever version the user selected.
+/// Warm the login-shell probe off the caller's thread: the first resolution can
+/// be requested from an async spawn path, and the probe may take up to
+/// `LOGIN_SHELL_TIMEOUT`.
+pub fn prime_login_shell_path() {
+    let _ = login_shell_path();
+}
+
+fn version_rank(name: Option<&std::ffi::OsStr>) -> Vec<u64> {
+    name.map(|name| {
+        name.to_string_lossy()
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|part| part.parse().ok())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Newest version first by numeric components, so `v26.x` beats `v9.x`.
+fn newest_first(mut versions: Vec<PathBuf>) -> Vec<PathBuf> {
+    versions.sort_by(|a, b| version_rank(b.file_name()).cmp(&version_rank(a.file_name())));
+    versions
+}
+
+/// Versioned Node bin dirs of nvm/fnm, newest first: npm's global bin sits next
+/// to the `node` binary of whichever version the user selected.
 fn versioned_node_bins(home: &Path) -> Vec<PathBuf> {
     let roots = [
         home.join(".nvm").join("versions").join("node"),
@@ -182,9 +234,7 @@ fn versioned_node_bins(home: &Path) -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(&root) else {
             continue;
         };
-        let mut versions: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-        versions.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
-        for version in versions {
+        for version in newest_first(entries.flatten().map(|entry| entry.path()).collect()) {
             bins.push(version.join("bin")); // nvm
             bins.push(version.join("installation").join("bin")); // fnm
         }
@@ -231,32 +281,23 @@ fn fallback_dirs() -> Vec<PathBuf> {
 /// Directories searched for `pi`/`node`, in priority order: the inherited
 /// `PATH`, then the login shell's `PATH`, then common install locations.
 ///
-/// Resolved once per process: the login-shell probe spawns a shell.
-fn path_dirs() -> &'static [PathBuf] {
-    static CACHE: OnceLock<Vec<PathBuf>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let mut dirs = Vec::new();
-        push_path_var(&mut dirs, std::env::var_os("PATH"));
-        push_path_var(&mut dirs, login_shell_path().map(OsString::from));
-        for dir in fallback_dirs() {
-            push_dir(&mut dirs, dir);
-        }
-        dirs
-    })
+/// Re-scanned per call so a Pi installed or upgraded while the app runs is
+/// found without a restart; only the shell probe behind it is cached.
+fn path_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    push_path_var(&mut dirs, std::env::var_os("PATH"));
+    push_path_var(&mut dirs, login_shell_path().map(OsString::from));
+    for dir in fallback_dirs() {
+        push_dir(&mut dirs, dir);
+    }
+    dirs
 }
 
 /// `PATH` for spawned children, matching the order used for discovery so that
 /// a resolved `pi` finds `node` and the tools it runs behave like in a shell.
-///
-/// Cached; cheap enough to apply to every spawn.
 pub fn child_path_env() -> OsString {
-    static CACHE: OnceLock<OsString> = OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            std::env::join_paths(path_dirs().iter().cloned())
-                .unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
-        })
-        .clone()
+    std::env::join_paths(path_dirs())
+        .unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
 }
 
 pub(crate) fn is_windows_script(path: &str) -> bool {
@@ -552,7 +593,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let shell = dir.join("fake-shell");
         // Stands in for a profile that extends PATH (nvm/Homebrew/asdf/...).
-        std::fs::write(&shell, "#!/bin/sh\nprintf %s '/opt/npm/bin:/usr/bin'\n").unwrap();
+        std::fs::write(
+            &shell,
+            format!("#!/bin/sh\nprintf '{PATH_MARKER}%s\\n' '/opt/npm/bin:/usr/bin'\n"),
+        )
+        .unwrap();
         std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
             read_login_shell_path(&shell.to_string_lossy()).as_deref(),
@@ -568,14 +613,82 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// `-l -i` is the first attempt (rc files hold nvm/npm prefixes); a shell
+    /// that refuses an interactive start still yields its login `PATH`.
+    #[cfg(unix)]
     #[test]
-    fn shell_banners_do_not_become_search_dirs() {
+    fn interactive_probe_falls_back_to_the_login_shell() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("pix-shell-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell = dir.join("login-only-shell");
+        std::fs::write(
+            &shell,
+            format!(
+                "#!/bin/sh\n[ \"$2\" = \"-i\" ] && exit 1\nprintf '{PATH_MARKER}%s\\n' '/login/bin:/usr/bin'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            normalize_shell_path("restored session\n/opt/npm/bin:/usr/bin\n").as_deref(),
+            read_login_shell_path(&shell.to_string_lossy()).as_deref(),
+            Some("/login/bin:/usr/bin")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_marked_shell_output_line_is_the_path() {
+        assert_eq!(
+            normalize_shell_path(&format!("restored session\n{PATH_MARKER}/opt/npm/bin:/usr/bin\n"))
+                .as_deref(),
             Some("/opt/npm/bin:/usr/bin")
+        );
+        // Output printed after the marker must not shadow it.
+        assert_eq!(
+            normalize_shell_path(&format!("{PATH_MARKER}/a/bin:/b/bin\ntrailing noise\n")).as_deref(),
+            Some("/a/bin:/b/bin")
         );
         assert_eq!(normalize_shell_path("\n\n"), None);
         assert_eq!(normalize_shell_path("command not found"), None);
+        assert_eq!(normalize_shell_path(&format!("{PATH_MARKER}command not found\n")), None);
+    }
+
+    #[test]
+    fn node_versions_sort_numerically_not_lexicographically() {
+        let versions: Vec<PathBuf> = ["v9.11.2", "v8.17.0", "v26.13.1"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(
+            newest_first(versions),
+            ["v26.13.1", "v9.11.2", "v8.17.0"]
+                .iter()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn nvm_bins_prefer_the_newest_installed_version() {
+        let home = std::env::temp_dir().join(format!("pix-nvm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for version in ["v9.11.2", "v26.13.1"] {
+            std::fs::create_dir_all(
+                home.join(".nvm")
+                    .join("versions")
+                    .join("node")
+                    .join(version)
+                    .join("bin"),
+            )
+            .unwrap();
+        }
+        let bins = versioned_node_bins(&home);
+        // Two entries per version (nvm `bin`, fnm `installation/bin`).
+        assert_eq!(bins[0], home.join(".nvm/versions/node/v26.13.1/bin"));
+        assert_eq!(bins[2], home.join(".nvm/versions/node/v9.11.2/bin"));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[cfg(unix)]
@@ -598,7 +711,9 @@ mod tests {
         symlink(package.join("dist/bundle/cli.js"), bin.join("pi")).unwrap();
 
         let (node, dist) = sdk_from_candidates(&[bin.join("pi")]).expect("npm layout has dist/core");
-        assert_eq!(dist, package.join("dist"));
+        // The symlink is resolved before `dist/core` is looked up, so the
+        // expectation must be canonical too (`/tmp` vs `/private/tmp`).
+        assert_eq!(dist, dunce::canonicalize(package.join("dist")).unwrap());
         assert_eq!(node, bin.join("node").to_string_lossy());
 
         // An installed SDK without dist/core must not silently degrade.
