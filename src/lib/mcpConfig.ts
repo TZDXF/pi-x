@@ -104,8 +104,10 @@ export function mcpStateLabelKey(state: string): { key: string; raw?: string } {
 // pi 1.8's mcp.json schema: `mcpServers: { name: def }` where a def is either
 // stdio (`command`, optional `args`/`env`/`cwd`) or streamable HTTP (`url`,
 // optional `headers`; legacy `type: "sse"` is rejected by pi). Defs also allow
-// `type`, `protocol`, `enabled`, `timeout`, `exposure`, `toolExposure` and
-// `oauth` — everything the form does not model is preserved verbatim.
+// `type`, `protocol`, `enabled`, `timeout`, `exposure`, `toolExposure`,
+// `oauth` and `auth: { provider }` (the pi provider whose credential is sent
+// as a bearer token; user-level mcp.json only) — everything the form does not
+// model is preserved verbatim.
 
 /** Transports the structured editor models; pi also accepts `type:
  *  "streamable-http"`, normalized to "http" here. */
@@ -166,6 +168,9 @@ export interface McpServerForm {
   headers: Record<string, string>
   /** Pi's protocol mode; absent in mcp.json means auto. */
   protocol: McpProtocol
+  /** pi 1.8 `auth.provider`: send this provider's credential as a bearer
+   *  token. Empty = no `auth` (pi then uses OAuth or `headers` instead). */
+  authProvider: string
   /** undefined = field absent in the def (pi treats missing as enabled). */
   enabled: boolean | undefined
 }
@@ -184,6 +189,13 @@ function stringArgList(value: unknown): string[] {
   return value.filter((item): item is string => typeof item === "string")
 }
 
+/** `auth.provider`, or "" when the def has no (usable) provider auth. */
+export function mcpAuthProvider(def: Record<string, unknown>): string {
+  const auth = def.auth
+  if (!isJsonRecord(auth)) return ""
+  return typeof auth.provider === "string" ? auth.provider.trim() : ""
+}
+
 export function mcpFormFromDef(def: Record<string, unknown>): McpServerForm {
   const transport: McpTransport = mcpEntryTransport(def) === "http" ? "http" : "stdio"
   return {
@@ -195,6 +207,7 @@ export function mcpFormFromDef(def: Record<string, unknown>): McpServerForm {
     url: typeof def.url === "string" ? def.url : "",
     headers: stringRecord(def.headers),
     protocol: def.protocol === "2026-07-28" ? "2026-07-28" : "auto",
+    authProvider: mcpAuthProvider(def),
     enabled: typeof def.enabled === "boolean" ? def.enabled : undefined,
   }
 }
@@ -227,6 +240,17 @@ export function applyMcpForm(def: Record<string, unknown>, form: McpServerForm):
     next.url = form.url.trim()
     setOrDelete(next, "headers", nonEmptyRecord(form.headers))
   }
+  // `auth` is HTTP-only (pi ignores it for stdio); sibling fields such as a
+  // future `auth.scope` stay on the object when the provider is rewritten.
+  const authProvider = (form.authProvider ?? "").trim()
+  if (form.transport === "http" && authProvider) {
+    next.auth = {
+      ...(isJsonRecord(next.auth) ? next.auth : {}),
+      provider: authProvider,
+    }
+  } else {
+    delete next.auth
+  }
   if (form.protocol === "2026-07-28") next.protocol = form.protocol
   // Keep an explicit valid "auto"; auto is the default when absent. A value
   // Pi 1.8 does not accept is not an unknown setting and is dropped.
@@ -252,19 +276,39 @@ function nonEmptyRecord(map: Record<string, string>): Record<string, string> | u
 /** Save-time validation for one form. The name is not checked here: the
  *  dialog validates it (required/charset) and the settings page rejects
  *  conflicts against the document. */
-export function mcpFormError(form: McpServerForm): "commandRequired" | "urlRequired" | "urlInvalid" | null {
+export function mcpFormError(
+  form: McpServerForm,
+  /** Scope of the edited mcp.json; `auth` is only usable in the user-level file. */
+  scope: "global" | "project" = "global",
+): "commandRequired" | "urlRequired" | "urlInvalid" | "authRequiresHttps" | null {
   if (form.transport === "stdio") {
     if (!form.command.trim()) return "commandRequired"
     return null
   }
   const url = form.url.trim()
   if (!url) return "urlRequired"
+  let parsed: URL
   try {
-    if (!/^https?:$/.test(new URL(url).protocol)) return "urlInvalid"
+    parsed = new URL(url)
   } catch {
     return "urlInvalid"
   }
+  if (!/^https?:$/.test(parsed.protocol)) return "urlInvalid"
+  // pi sends the provider credential to `url`, so `auth` requires HTTPS
+  // unless the server is a loopback address (pi's rule).
+  if (
+    scope === "global" &&
+    (form.authProvider ?? "").trim() &&
+    parsed.protocol !== "https:" &&
+    !isLoopbackHost(parsed.hostname)
+  ) {
+    return "authRequiresHttps"
+  }
   return null
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]"
 }
 
 /** Insert/replace a named server in a validated document (in place) and

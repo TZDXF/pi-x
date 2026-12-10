@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import vm from "node:vm"
 import ts from "typescript"
 import { computed, reactive } from "vue"
-import { groupModelsByProvider } from "@/lib/modelSelection"
+import { groupModelsByProvider, modelDisplayName } from "@/lib/modelSelection"
 import { modelKey } from "@/lib/modelKey"
 
 test("provider groups retain first-seen order, model order, and model metadata", () => {
@@ -33,6 +33,25 @@ test("empty lists and duplicate model IDs across providers are preserved", () =>
   ])
 })
 
+test("pi 1.9 ranks sort each provider and ties keep the caller's order", () => {
+  const models = [
+    { provider: "p", id: "preset", name: "Preset", rank: 0 },
+    { provider: "p", id: "cached", name: "Cached", rank: 1, label: "hf cache" },
+    { provider: "p", id: "draft", name: "Draft", rank: 2, label: "draft for preset" },
+    { provider: "p", id: "plain", name: "Plain" },
+  ]
+  const [group] = groupModelsByProvider(models)
+  // Unranked models are rank 0 and keep their catalog position among ties.
+  expect(group.models.map(model => model.id)).toEqual(["preset", "plain", "cached", "draft"])
+  expect(models.map(model => model.id)).toEqual(["preset", "cached", "draft", "plain"])
+})
+
+test("model display names append the provider label when present", () => {
+  expect(modelDisplayName({ provider: "p", id: "m" })).toBe("m")
+  expect(modelDisplayName({ provider: "p", id: "m", name: "Named" })).toBe("Named")
+  expect(modelDisplayName({ provider: "p", id: "m", name: "Named", label: "hf cache" })).toBe("Named · hf cache")
+})
+
 test("the conversation select keeps reactive grouping and provider/model key matching", () => {
   const props = reactive({
     modelValue: "one/nested/model",
@@ -48,6 +67,7 @@ test("the conversation select keeps reactive grouping and provider/model key mat
   const context = vm.createContext({
     computed,
     groupModelsByProvider,
+    modelDisplayName,
     modelKey,
     defineProps: () => props,
     withDefaults: value => value,

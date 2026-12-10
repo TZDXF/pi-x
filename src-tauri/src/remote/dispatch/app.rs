@@ -74,6 +74,7 @@ pub(super) async fn handle(
             )?),
             "mcp_check" => Ok(to_json(
                 crate::mcp::mcp_check(
+                    app.clone(),
                     text(a, "scope")?,
                     text(a, "name")?,
                     a["project"].as_str().map(str::to_owned),

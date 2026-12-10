@@ -4,6 +4,7 @@ use super::http::fetch_http_tools;
 use super::process::build_list_command;
 use super::stdio::fetch_stdio_tools;
 use crate::errors::{pix_error, pix_error_detail};
+use crate::pi_locate::PiInfo;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -34,6 +35,10 @@ pub struct McpServerReport {
     pub resources: Option<bool>,
     #[serde(default)]
     pub error: Option<String>,
+    /// pi 1.8 `auth.provider`: the server authenticates with this provider's
+    /// credential. Absent for servers without `auth`.
+    #[serde(default, rename = "authProvider")]
+    pub auth_provider: Option<String>,
 }
 
 // Before pi 1.2 this field was a count. Keep old remote installations usable,
@@ -127,7 +132,7 @@ pub async fn mcp_status(app: tauri::AppHandle, project: Option<String>) -> Resul
     let (code, report) = mcp_list_json(&info, project.as_deref()).await?;
     // Tool definitions for the load-cost estimate, fetched concurrently from
     // the enabled connected servers (see collect_tool_defs).
-    let tool_defs = collect_tool_defs(&report, project.as_deref()).await;
+    let tool_defs = collect_tool_defs(&report, project.as_deref(), &info).await;
     let servers: Vec<Value> = report
         .servers
         .iter()
@@ -148,6 +153,7 @@ pub async fn mcp_status(app: tauri::AppHandle, project: Option<String>) -> Resul
                 "tools": s.tools,
                 "resources": s.resources,
                 "error": s.error,
+                "authProvider": s.auth_provider,
                 "toolDefs": tool_defs.get(&format!("{scope}:{}", s.name)),
             })
         })
@@ -163,9 +169,9 @@ pub async fn mcp_status(app: tauri::AppHandle, project: Option<String>) -> Resul
 
 /// Tool definitions of one server definition; the transport dispatch mirrors
 /// the connection check (url present → Streamable HTTP, else stdio).
-async fn fetch_tool_defs(def: &Value) -> Result<Vec<Value>, String> {
+async fn fetch_tool_defs(def: &Value, info: &PiInfo) -> Result<Vec<Value>, String> {
     if def.get("url").is_some() {
-        fetch_http_tools(def).await
+        fetch_http_tools(def, info).await
     } else {
         fetch_stdio_tools(def).await
     }
@@ -177,6 +183,7 @@ async fn fetch_tool_defs(def: &Value) -> Result<Vec<Value>, String> {
 async fn collect_tool_defs(
     report: &McpListOutput,
     project: Option<&str>,
+    info: &PiInfo,
 ) -> HashMap<String, Vec<Value>> {
     let docs = read_scope_docs(project);
     let mut tasks = Vec::new();
@@ -199,8 +206,9 @@ async fn collect_tool_defs(
             continue;
         };
         let key = format!("{scope}:{}", server.name);
+        let info = info.clone();
         tasks.push(tokio::spawn(async move {
-            match fetch_tool_defs(&def).await {
+            match fetch_tool_defs(&def, &info).await {
                 Ok(tools) => Some((key, tools)),
                 Err(_) => None,
             }

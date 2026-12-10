@@ -422,9 +422,10 @@ export default {
     toolsTitle: 'Tools of "{name}"',
     toolsDialogDesc:
       'All tools exposed by this server; "~N tokens" estimates the context cost of the tool definitions when loaded, the other part shows usage in the current session.',
+    authProvider: "Credentials: {provider}",
     loadLabel: "Load cost (estimated)",
     loadHint:
-      "Estimated at ~4 characters/token from tool names, descriptions and parameter schemas; actual context cost varies with exposure (deferred tools cost nothing until first invoked).",
+      "Estimated at ~4 characters/token from tool names, descriptions and parameter schemas; actual context cost varies with exposure (deferred tools cost nothing until first invoked; from pi 1.9 a codemode-exposed server occupies one namespace line in the prompt section and its tools are looked up with api(), no longer inlined).",
     toolCalls: "{count} calls",
     toolUnused: "Not called in this session",
     usageLabel: "Session context usage (estimated)",
@@ -489,6 +490,12 @@ export default {
       addHeader: "Add header",
       headerKeyPlaceholder: "e.g. Authorization",
       headerValuePlaceholder: "Value",
+      authProviderLabel: "Credential provider (auth.provider)",
+      authProviderPlaceholder: "e.g. mycompany",
+      authProviderHint:
+        "A provider id you signed into or configured a key for in pi; the handshake sends its credential as a bearer token, exactly like pi. Only the user-level mcp.json supports this.",
+      authProviderProjectHint:
+        "A project mcp.json cannot use auth.provider (a pi restriction); configure it in the user-level file.",
       enabledLabel: "Enabled",
       jsonLabel: "Server definition JSON",
       jsonHint:
@@ -506,6 +513,7 @@ export default {
         commandRequired: "A stdio server needs a command.",
         urlRequired: "An HTTP server needs a URL.",
         urlInvalid: "The URL must be an http(s) address.",
+        authRequiresHttps: "With auth.provider the URL must be https (localhost excepted).",
       },
       nameConflict: 'A server named "{name}" already exists.',
     },
@@ -1754,6 +1762,9 @@ export default {
     mcpToolsFailed: "Failed to fetch tool definitions: {detail}",
     mcpToolsTimeout: "Fetching tool definitions timed out (30s)",
     mcpToolsNoResponse: "The server response contains no tools/list result",
+    mcpAuthMissing: 'Cannot resolve the credentials of provider "{provider}". Run /login {provider} first: {detail}',
+    mcpAuthTimeout: "Resolving the MCP server credentials timed out (30 s)",
+    mcpAuthFailed: "Running pi auth failed: {detail}",
     sshMissing:
       "No local ssh client found. On Windows, install the OpenSSH client under Settings → Apps → Optional features.",
     sshAuthFailed:

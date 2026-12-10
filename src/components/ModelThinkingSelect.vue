@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue"
 import { useI18n } from "vue-i18n"
-import { groupModelsByProvider } from "@/lib/modelSelection"
+import { groupModelsByProvider, modelDisplayName } from "@/lib/modelSelection"
 import { modelKey } from "@/lib/modelKey"
 import { ChevronDownIcon } from "@lucide/vue"
 import {
@@ -21,7 +21,7 @@ import { Slider } from "@/components/ui/slider"
 const props = defineProps<{
   modelValue: string
   thinkingLevel: string
-  models: { provider: string; id: string; name?: string }[]
+  models: { provider: string; id: string; name?: string; label?: string; rank?: number }[]
   availableThinking: string[]
   disabled?: boolean
 }>()
@@ -67,14 +67,12 @@ function onSliderChange(value: unknown) {
         type="button"
         :disabled="disabled"
         :title="
-          selectedModel
-            ? `${selectedModel.name || selectedModel.id} ${levelLabel(thinkingLevel)}`
-            : t('chat.selectModel')
+          selectedModel ? `${modelDisplayName(selectedModel)} ${levelLabel(thinkingLevel)}` : t('chat.selectModel')
         "
         class="flex h-8 min-w-0 max-w-60 max-[900px]:max-w-45 items-center gap-1 rounded-lg px-2 text-xs whitespace-nowrap text-foreground outline-none select-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
       >
         <span class="min-w-0 truncate">{{
-          selectedModel ? selectedModel.name || selectedModel.id : t("chat.selectModel")
+          selectedModel ? modelDisplayName(selectedModel) : t("chat.selectModel")
         }}</span>
         <span class="min-w-0 truncate text-muted-foreground">{{ levelLabel(thinkingLevel) }}</span>
         <ChevronDownIcon class="size-3.5 shrink-0 text-muted-foreground" />
@@ -84,9 +82,7 @@ function onSliderChange(value: unknown) {
       <DropdownMenuSub>
         <DropdownMenuSubTrigger class="max-w-56">
           <span class="min-w-0 truncate">{{
-            selectedModel
-              ? `${selectedModel.name || selectedModel.id} ${levelLabel(thinkingLevel)}`
-              : t("chat.selectModel")
+            selectedModel ? `${modelDisplayName(selectedModel)} ${levelLabel(thinkingLevel)}` : t("chat.selectModel")
           }}</span>
         </DropdownMenuSubTrigger>
         <DropdownMenuSubContent class="max-h-72 overflow-y-auto">
@@ -102,6 +98,7 @@ function onSliderChange(value: unknown) {
                 @select="event => event.preventDefault()"
               >
                 {{ model.name || model.id }}
+                <span v-if="model.label" class="ml-1 text-muted-foreground">{{ model.label }}</span>
               </DropdownMenuRadioItem>
             </template>
           </DropdownMenuRadioGroup>

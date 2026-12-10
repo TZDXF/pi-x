@@ -3,11 +3,12 @@
  *  summary, usage estimates, inline tool badges (+N overflow) and the error
  *  pre. The parent owns the document — the card only emits edit/delete and
  *  the request to open the full tool list. */
+import { computed } from "vue"
 import { useI18n } from "vue-i18n"
 import { Pencil, Trash2 } from "@lucide/vue"
 import type { McpServerStatus } from "@/api/piClient"
 import { compactNumber } from "@/lib/format"
-import { mcpEntryTransport, mcpStateLabelKey, type McpEntryTransport } from "@/lib/mcpConfig"
+import { mcpAuthProvider, mcpEntryTransport, mcpStateLabelKey, type McpEntryTransport } from "@/lib/mcpConfig"
 import type { McpServerLoad, McpServerUsage } from "@/lib/mcpUsage"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -65,6 +66,10 @@ function isServerDisabled(def: Record<string, unknown>): boolean {
   return def.enabled === false
 }
 
+/** pi 1.8 `auth.provider`; pi's live report also names it, the file is the
+ *  fallback before the first status fetch. */
+const authProvider = computed(() => mcpAuthProvider(props.entry.def) || props.entry.status?.authProvider || "")
+
 /** Tools shown inline before the "+N" overflow into the tools dialog. */
 const INLINE_TOOL_LIMIT = 6
 
@@ -86,6 +91,9 @@ function overflowToolCount(server: McpServerStatus): number {
       </Badge>
       <Badge v-if="isServerDisabled(entry.def)" variant="outline" class="text-muted-foreground">
         {{ t("mcpConfig.state.disabled") }}
+      </Badge>
+      <Badge v-if="authProvider" variant="outline" class="text-muted-foreground">
+        {{ t("mcpConfig.authProvider", { provider: authProvider }) }}
       </Badge>
       <span v-if="entry.transport === 'unknown'" class="rounded bg-muted px-2 py-0.5 text-xs text-muted-foreground">
         {{ t("mcpConfig.unknownShape") }}

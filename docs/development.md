@@ -1,6 +1,6 @@
 # 开发指南
 
-面向要改 PiX 代码的人。使用说明见 [README](../README.md)。pi 兼容性背景见 [pi-1.5-compatibility.md](pi-1.5-compatibility.md)，辅助聊天协议见 [aux-chat-spec.md](aux-chat-spec.md)。
+面向要改 PiX 代码的人。使用说明见 [README](../README.md)。pi 兼容性背景见 [pi-1.5-compatibility.md](pi-1.5-compatibility.md)、[pi-1.6-1.7-compatibility.md](pi-1.6-1.7-compatibility.md) 与 [pi-1.8-1.9-compatibility.md](pi-1.8-1.9-compatibility.md)，辅助聊天协议见 [aux-chat-spec.md](aux-chat-spec.md)。
 
 ## 架构概览
 

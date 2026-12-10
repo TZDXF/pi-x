@@ -96,6 +96,7 @@ const {
   mcpServerEntries,
   mcpFormFromDef,
   applyMcpForm,
+  mcpAuthProvider,
   mcpFormError,
   upsertMcpServer,
   removeMcpServer,
@@ -194,6 +195,41 @@ test("form validation requires command or a well-formed url", () => {
   expect(mcpFormError({ ...http, url: "" })).toBe("urlRequired")
   expect(mcpFormError({ ...http, url: "ftp://x" })).toBe("urlInvalid")
   expect(mcpFormError(http)).toBe(null)
+})
+
+test("provider auth round-trips, keeps sibling fields and is http-only", () => {
+  const http = { url: "https://x/mcp", headers: { A: "1" }, auth: { provider: "demo", extra: 1 } }
+  const form = mcpFormFromDef(http)
+  expect(form.authProvider).toBe("demo")
+  expect(mcpAuthProvider(http)).toBe("demo")
+  const kept = applyMcpForm(http, { ...form, authProvider: " other " })
+  expect(kept.auth).toEqual({ provider: "other", extra: 1 })
+  expect(kept.headers).toEqual({ A: "1" })
+  // Clearing the field removes `auth`; stdio definitions never keep it.
+  expect(applyMcpForm(http, { ...form, authProvider: "" })).not.toHaveProperty("auth")
+  const stdio = applyMcpForm(http, { ...form, transport: "stdio", command: "npx" })
+  expect(stdio).not.toHaveProperty("auth")
+  expect(stdio).not.toHaveProperty("url")
+  // Broken or non-object `auth` values read as "no provider" without throwing.
+  expect(mcpAuthProvider({ auth: { provider: "  " } })).toBe("")
+  expect(mcpAuthProvider({ auth: "demo" })).toBe("")
+  expect(mcpAuthProvider({ auth: { provider: 7 } })).toBe("")
+})
+
+test("provider auth requires https except on loopback", () => {
+  const form = mcpFormFromDef({ url: "http://example.com/mcp", auth: { provider: "demo" } })
+  expect(mcpFormError(form)).toBe("authRequiresHttps")
+  for (const url of [
+    "https://example.com/mcp",
+    "http://localhost:8080/mcp",
+    "http://127.0.0.1:8080/mcp",
+    "http://[::1]:8080/mcp",
+  ]) {
+    expect(mcpFormError({ ...form, url }), url).toBe(null)
+  }
+  // A project-level file keeps an existing `auth` untouched (the field is
+  // read-only there), so its URL must not block saving unrelated edits.
+  expect(mcpFormError(form, "project")).toBe(null)
 })
 
 test("upsert and remove keep document shape and unknown fields", () => {

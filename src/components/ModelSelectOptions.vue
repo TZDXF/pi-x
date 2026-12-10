@@ -11,6 +11,7 @@ defineProps<{ groups: { provider: string; models: SelectableModel[] }[] }>()
     <SelectLabel>{{ group.provider }}</SelectLabel>
     <SelectItem v-for="model in group.models" :key="modelKey(model)" :value="modelKey(model)" class="text-xs">
       {{ model.name || model.id }}
+      <span v-if="model.label" class="ml-1 text-muted-foreground">{{ model.label }}</span>
     </SelectItem>
   </SelectGroup>
 </template>

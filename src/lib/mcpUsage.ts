@@ -88,8 +88,10 @@ function declaredDescription(def: McpToolDef, server: string): string {
  * provider receives per tool when the server's tools are declared directly:
  * the full `mcp__<server>__<tool>` name, the description and the parameter
  * schema, at the same chars-per-token heuristic as the session estimate.
- * Actual cost varies with exposure: codemode compresses the declarations into
- * a budgeted description, deferred tools cost nothing until first invoked.
+ * Actual cost varies with exposure: from pi 1.9 codemode lists the server as
+ * one namespace line in its own prompt section and scripts look tools up with
+ * api() (`codemode.inlineBudget` defaults to 0), so the declarations are no
+ * longer inlined; deferred tools cost nothing until first invoked.
  * Returns null when the server exposes no tool definitions.
  */
 export function estimateMcpLoadUsage(server: string, defs: McpToolDef[]): McpServerLoad | null {

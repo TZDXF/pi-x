@@ -41,6 +41,8 @@ const props = defineProps<{
   open: boolean
   /** null = create; otherwise edit this server (def may carry unknown fields). */
   server: { name: string; def: Record<string, unknown> } | null
+  /** Scope the definition is written to; pi only allows `auth` in the user-level file. */
+  scope: "global" | "project"
   /** True while the parent persists the submission to mcp.json. */
   saving?: boolean
 }>()
@@ -139,8 +141,10 @@ function serializeDefinition(): string {
   return hasContent ? JSON.stringify(def, null, 2) : ""
 }
 
-const urlInvalid = computed(() => mcpFormError(form.value) === "urlInvalid")
-const formError = computed(() => mcpFormError(form.value))
+const formError = computed(() => mcpFormError(form.value, props.scope))
+const urlError = computed(() =>
+  formError.value === "urlInvalid" || formError.value === "authRequiresHttps" ? formError.value : null,
+)
 const saveDisabled = computed(() => {
   if (mode.value === "json") return !jsonText.value.trim()
   // A stale name error only blocks saving while the name is still filled in;
@@ -363,11 +367,11 @@ function submit() {
                 v-model="form.url"
                 class="h-8 font-mono text-xs"
                 :placeholder="t('mcpConfig.editor.urlPlaceholder')"
-                :aria-invalid="urlInvalid || undefined"
+                :aria-invalid="!!urlError || undefined"
                 spellcheck="false"
               />
-              <p v-if="urlInvalid" class="text-xs text-destructive">
-                {{ t("mcpConfig.editor.errors.urlInvalid") }}
+              <p v-if="urlError" class="text-xs text-destructive">
+                {{ t(`mcpConfig.editor.errors.${urlError}`) }}
               </p>
             </div>
             <div class="flex flex-col gap-1.5">
@@ -379,6 +383,28 @@ function submit() {
                 :value-placeholder="t('mcpConfig.editor.headerValuePlaceholder')"
                 @update:rows="headerRows = $event"
               />
+            </div>
+            <div class="flex flex-col gap-1">
+              <label class="text-xs text-muted-foreground" for="mcp-server-auth-provider">{{
+                t("mcpConfig.editor.authProviderLabel")
+              }}</label>
+              <Input
+                id="mcp-server-auth-provider"
+                v-model="form.authProvider"
+                class="h-8 font-mono text-xs"
+                :placeholder="t('mcpConfig.editor.authProviderPlaceholder')"
+                :disabled="scope !== 'global'"
+                spellcheck="false"
+              />
+              <p class="text-[11px] text-muted-foreground">
+                {{
+                  t(
+                    scope === "global"
+                      ? "mcpConfig.editor.authProviderHint"
+                      : "mcpConfig.editor.authProviderProjectHint",
+                  )
+                }}
+              </p>
             </div>
           </template>
 

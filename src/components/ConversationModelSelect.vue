@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue"
 import { useI18n } from "vue-i18n"
-import { groupModelsByProvider } from "@/lib/modelSelection"
+import { groupModelsByProvider, modelDisplayName } from "@/lib/modelSelection"
 import ModelSelectOptions from "@/components/ModelSelectOptions.vue"
 import { modelKey } from "@/lib/modelKey"
 import { Select, SelectContent, SelectTrigger, SelectValue } from "@/components/ui/select"
@@ -9,7 +9,7 @@ import { Select, SelectContent, SelectTrigger, SelectValue } from "@/components/
 const props = withDefaults(
   defineProps<{
     modelValue: string
-    models: { provider: string; id: string; name?: string }[]
+    models: { provider: string; id: string; name?: string; label?: string; rank?: number }[]
     disabled?: boolean
     id?: string
     triggerClass?: string
@@ -39,8 +39,8 @@ const groups = computed(() => groupModelsByProvider(props.models))
         {{
           selectedModel
             ? showProvider
-              ? `${selectedModel.provider} / ${selectedModel.name || selectedModel.id}`
-              : selectedModel.name || selectedModel.id
+              ? `${selectedModel.provider} / ${modelDisplayName(selectedModel)}`
+              : modelDisplayName(selectedModel)
             : t("chat.selectModel")
         }}
       </SelectValue>

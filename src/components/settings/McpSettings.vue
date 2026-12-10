@@ -367,7 +367,13 @@ onMounted(load)
     </section>
   </div>
 
-  <McpServerEditor v-model:open="dialogOpen" :server="editingServer" :saving="saving" @submit="onServerSubmit" />
+  <McpServerEditor
+    v-model:open="dialogOpen"
+    :server="editingServer"
+    :scope="activeScope"
+    :saving="saving"
+    @submit="onServerSubmit"
+  />
 
   <McpToolsDialog
     :name="toolsDialog?.name ?? null"

@@ -20,6 +20,12 @@ export interface Model {
   baseUrl: string
   reasoning: boolean
   thinkingLevelMap?: Record<string, string | null>
+  /** pi 1.9 model label (llama.cpp reports "preset", "hf cache", "draft for …");
+   *  only present when the provider writes one. */
+  label?: string
+  /** pi 1.9 ordering hint: lower sorts first, absent means 0. Set across all
+   *  providers, not per provider. */
+  rank?: number
   input: string[]
   contextWindow: number
   maxTokens: number

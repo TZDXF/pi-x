@@ -8,6 +8,7 @@
 //! user request.
 
 mod config;
+mod credential;
 mod http;
 mod process;
 mod protocol;
@@ -50,9 +51,11 @@ pub async fn mcp_status(app: tauri::AppHandle, project: Option<String>) -> Resul
 /// Connection check for one server in a mcp.json scope. Returns ok, latency
 /// and (on failure) an error message; the handshake follows Pi 1.8's protocol
 /// mode (legacy `initialize` with stateless fallback, or forced
-/// `2026-07-28`), so a passing check means pi can talk to the server.
+/// `2026-07-28`) and resolves `auth.provider` credentials the way pi does, so
+/// a passing check means pi can talk to the server.
 #[tauri::command]
 pub async fn mcp_check(
+    app: tauri::AppHandle,
     scope: String,
     name: String,
     project: Option<String>,
@@ -63,7 +66,22 @@ pub async fn mcp_check(
     let doc = validate_config_text(raw.trim_start_matches('\u{feff}'))?;
     let def = server_def(&doc, &name)?.clone();
     let result = if def.get("url").is_some() {
-        check_http(&def).await
+        // Provider credentials are resolved through the configured pi binary,
+        // so only servers using `auth.provider` need pi to be located.
+        let info = if credential::auth_provider(&def).is_some() {
+            let cfg = crate::commands::app_config_get(app)?;
+            let info = crate::pi_locate::detect(cfg.pi_path).await;
+            if !info.found {
+                return Err(crate::errors::pix_error(
+                    "piNotFound",
+                    "未找到 pi，请先在设置中配置 pi 路径",
+                ));
+            }
+            info
+        } else {
+            Default::default()
+        };
+        check_http(&def, &info).await
     } else {
         check_stdio(&def).await
     };

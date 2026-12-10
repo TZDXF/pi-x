@@ -41,6 +41,9 @@ export interface McpServerStatus {
   resources?: boolean | null
   /** Connection error, e.g. the tail of a stdio server's stderr. */
   error?: string | null
+  /** pi 1.8: provider whose credential authenticates a server configured with
+   *  `auth: { provider }`; absent otherwise. */
+  authProvider?: string | null
   /** Tool definitions fetched over MCP `tools/list` (enabled connected
    *  servers only); null when the fetch failed or did not run. Pi's
    *  `mcp list --json` reports tool names only, so definitions still come
