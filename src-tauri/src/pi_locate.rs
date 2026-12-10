@@ -4,11 +4,27 @@
 //! `cmd /C` is unreliable for piped subprocesses (npm's `goto #_undefined_#`
 //! shim trick can exit silently), so we parse the shim and launch
 //! `<node> <cli.js>` directly instead.
+//!
+//! A PiX installed from a `.app`/installer is started by the desktop, not by a
+//! shell, so it inherits a minimal `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin` on
+//! macOS) while `tauri dev` inherits the developer's shell `PATH`. Searching
+//! only the inherited `PATH` therefore finds an npm-installed `pi` in dev but
+//! not in the installed build — see `path_dirs`.
 
 use serde::Serialize;
+use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use crate::errors::pix_error;
+
+/// Upper bound for asking the login shell for its `PATH`. A broken profile must
+/// not stall pi detection or app start.
+const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_millis(2000);
 
 /// How to start the pi process.
 #[derive(Serialize, Clone, Debug)]
@@ -55,6 +71,10 @@ pub fn command_for(info: &PiInfo) -> Result<tokio::process::Command, String> {
             }
         }
     };
+    // Same search path pi was found on: an npm `pi` starts through its
+    // `#!/usr/bin/env node` shebang, so `node` must resolve even when the app
+    // itself was launched with a minimal PATH.
+    command.env("PATH", child_path_env());
     #[cfg(windows)]
     command.creation_flags(crate::process::CREATE_NO_WINDOW);
     Ok(command)
@@ -68,32 +88,175 @@ fn candidate_names() -> &'static [&'static str] {
     }
 }
 
+fn push_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if dir.is_absolute() && !dirs.contains(&dir) {
+        dirs.push(dir);
+    }
+}
+
+fn push_path_var(dirs: &mut Vec<PathBuf>, value: Option<OsString>) {
+    if let Some(value) = value {
+        for dir in std::env::split_paths(&value) {
+            push_dir(dirs, dir);
+        }
+    }
+}
+
+/// The user's login shell, used to recover the `PATH` a desktop launch loses.
+fn login_shell() -> Option<String> {
+    let from_env = std::env::var("SHELL")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| value.starts_with('/') && Path::new(value).is_file());
+    if from_env.is_some() {
+        return from_env;
+    }
+    let fallback = if cfg!(target_os = "macos") {
+        "/bin/zsh"
+    } else {
+        "/bin/sh"
+    };
+    Path::new(fallback).is_file().then(|| fallback.to_string())
+}
+
+/// `PATH` printed by `shell -l -c` (`-l` sources the profile, which is where
+/// nvm/fnm/asdf/Homebrew/npm prefixes are usually added).
+fn read_login_shell_path(shell: &str) -> Option<String> {
+    let mut child = std::process::Command::new(shell)
+        .args(["-l", "-c", "printf %s \"$PATH\""])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + LOGIN_SHELL_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => {}
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut raw = String::new();
+    child.stdout.take()?.read_to_string(&mut raw).ok()?;
+    normalize_shell_path(&raw)
+}
+
+/// Profiles may print banners on stdout; the `PATH` is the last non-empty line.
+fn normalize_shell_path(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).rfind(|line| !line.is_empty())?;
+    line.split(':').any(|entry| entry.starts_with('/')).then(|| line.to_string())
+}
+
+fn login_shell_path() -> Option<String> {
+    static CACHE: OnceLock<Option<String>> = OnceLock::new();
+    if cfg!(windows) {
+        return None; // Windows apps launched from Explorer inherit the user PATH
+    }
+    CACHE
+        .get_or_init(|| login_shell().and_then(|shell| read_login_shell_path(&shell)))
+        .clone()
+}
+
+/// Versioned Node bin dirs of nvm/fnm, newest directory first (best effort:
+/// version names sort lexicographically). npm's global bin sits next to the
+/// `node` binary of whichever version the user selected.
+fn versioned_node_bins(home: &Path) -> Vec<PathBuf> {
+    let roots = [
+        home.join(".nvm").join("versions").join("node"),
+        home.join(".local").join("share").join("fnm").join("node-versions"),
+        home.join("Library").join("Application Support").join("fnm").join("node-versions"),
+    ];
+    let mut bins = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        let mut versions: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        versions.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+        for version in versions {
+            bins.push(version.join("bin")); // nvm
+            bins.push(version.join("installation").join("bin")); // fnm
+        }
+    }
+    bins
+}
+
+/// Install locations a shell `PATH` usually covers but the inherited one may not.
 fn fallback_dirs() -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    if let Some(appdata) = dirs::data_dir() {
-        v.push(appdata.join("npm")); // npm global bin on Windows
+    let mut v: Vec<PathBuf> = Vec::new();
+    if cfg!(windows) {
+        if let Some(appdata) = dirs::data_dir() {
+            push_dir(&mut v, appdata.join("npm")); // npm global bin on Windows
+        }
+    } else {
+        // `dirs::executable_dir()` is None on macOS, so the classic npm
+        // prefixes were never searched there.
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+            push_dir(&mut v, PathBuf::from(dir));
+        }
     }
     if let Some(bin) = dirs::executable_dir() {
-        v.push(bin.to_path_buf());
+        push_dir(&mut v, bin.to_path_buf());
     }
     if let Some(home) = dirs::home_dir() {
-        v.push(home.join(".local").join("bin"));
-        v.push(home.join("bin"));
+        for sub in [
+            ".local/bin",
+            "bin",
+            ".npm-global/bin",
+            ".local/share/pnpm",
+            ".bun/bin",
+            ".volta/bin",
+            ".asdf/shims",
+        ] {
+            push_dir(&mut v, home.join(sub));
+        }
+        for dir in versioned_node_bins(&home) {
+            push_dir(&mut v, dir);
+        }
     }
     v
 }
 
-fn scan_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(path_var) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&path_var));
-    }
-    for d in fallback_dirs() {
-        if !dirs.contains(&d) {
-            dirs.push(d);
+/// Directories searched for `pi`/`node`, in priority order: the inherited
+/// `PATH`, then the login shell's `PATH`, then common install locations.
+///
+/// Resolved once per process: the login-shell probe spawns a shell.
+fn path_dirs() -> &'static [PathBuf] {
+    static CACHE: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut dirs = Vec::new();
+        push_path_var(&mut dirs, std::env::var_os("PATH"));
+        push_path_var(&mut dirs, login_shell_path().map(OsString::from));
+        for dir in fallback_dirs() {
+            push_dir(&mut dirs, dir);
         }
-    }
-    dirs
+        dirs
+    })
+}
+
+/// `PATH` for spawned children, matching the order used for discovery so that
+/// a resolved `pi` finds `node` and the tools it runs behave like in a shell.
+///
+/// Cached; cheap enough to apply to every spawn.
+pub fn child_path_env() -> OsString {
+    static CACHE: OnceLock<OsString> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            std::env::join_paths(path_dirs().iter().cloned())
+                .unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
+        })
+        .clone()
 }
 
 pub(crate) fn is_windows_script(path: &str) -> bool {
@@ -164,6 +327,12 @@ fn build_launcher(path: &str) -> Option<Launcher> {
 }
 
 pub async fn detect(custom_path: Option<String>) -> PiInfo {
+    let info = detect_uncached(custom_path).await;
+    log_detection_once(&info);
+    info
+}
+
+async fn detect_uncached(custom_path: Option<String>) -> PiInfo {
     // 1) user-configured path wins
     if let Some(p) = custom_path.filter(|s| !s.trim().is_empty()) {
         let p = p.trim().to_string();
@@ -181,8 +350,8 @@ pub async fn detect(custom_path: Option<String>) -> PiInfo {
         }
     }
 
-    // 2) scan PATH + common install locations
-    for dir in scan_dirs() {
+    // 2) scan the inherited PATH, the login shell's PATH and common install dirs
+    for dir in path_dirs() {
         for name in candidate_names() {
             let candidate = dir.join(name);
             if candidate.is_file() {
@@ -212,10 +381,38 @@ pub async fn detect(custom_path: Option<String>) -> PiInfo {
     }
 }
 
+/// Diagnostic line for the first resolution of the process: an installed build
+/// missing `pi` because of a desktop-launch `PATH` looks exactly like a broken
+/// SDK install from the outside (TZD-239).
+fn log_detection_once(info: &PiInfo) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if LOGGED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let searched = path_dirs().len();
+    let message = match info.path.as_deref() {
+        Some(path) => format!(
+            "detected path={path} source={} version={} searched={searched}",
+            info.source.as_deref().unwrap_or("-"),
+            info.version.as_deref().unwrap_or("-")
+        ),
+        None => format!(
+            "not found after {searched} dirs; PATH={}",
+            std::env::var("PATH").unwrap_or_default()
+        ),
+    };
+    crate::logs::write("pi", &message);
+}
+
+fn log_sdk_once(message: &str) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        crate::logs::write("pi", message);
+    }
+}
+
 /// Run `pi --version` to confirm the resolved launcher actually works.
 async fn probe_version(path: &str, launcher: Option<&Launcher>) -> Option<String> {
-    use std::process::Stdio;
-
     let mut cmd = command_for(&PiInfo {
         path: Some(path.to_string()),
         launcher: launcher.cloned(),
@@ -253,6 +450,25 @@ mod tests {
         assert!(error.contains("piLaunchUnknown"));
     }
 
+    /// Spawned children get the same search path discovery used: a desktop
+    /// launch's minimal PATH must not leak into `pi`/`node` startup (TZD-239).
+    #[test]
+    fn command_for_exports_the_merged_search_path() {
+        let command = command_for(&PiInfo {
+            path: Some("pi".into()),
+            launcher: Some(Launcher::Node { node: "node".into(), script: "cli.js".into() }),
+            ..PiInfo::default()
+        })
+        .unwrap();
+        let path = command
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| *key == "PATH")
+            .and_then(|(_, value)| value)
+            .expect("PATH should be set for the child");
+        assert_eq!(path, child_path_env());
+    }
+
     // Parses an npm `.cmd` shim with Windows separators; unreachable on other
     // platforms (build_launcher only resolves shims under cfg(windows)).
     #[cfg(windows)]
@@ -288,46 +504,187 @@ mod tests {
             _ => panic!("expected Node launcher"),
         }
     }
+
+    /// A desktop launch inherits a minimal PATH; discovery must still merge the
+    /// login shell's entries after it, keeping the inherited order first and
+    /// dropping duplicates.
+    #[test]
+    fn path_merge_keeps_inherited_order_and_dedupes() {
+        let inherited = std::env::join_paths(["/minimal/bin", "/shared/bin"]).unwrap();
+        let shell = std::env::join_paths(["/shared/bin", "/nvm/node/bin"]).unwrap();
+        let mut dirs = Vec::new();
+        push_path_var(&mut dirs, Some(inherited));
+        push_path_var(&mut dirs, Some(shell));
+        push_dir(&mut dirs, PathBuf::from("/nvm/node/bin"));
+        push_dir(&mut dirs, PathBuf::from("relative/bin"));
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/minimal/bin"),
+                PathBuf::from("/shared/bin"),
+                PathBuf::from("/nvm/node/bin"),
+            ]
+        );
+    }
+
+    /// The search path must start with the inherited PATH: a user-selected or
+    /// sandbox-injected `pi` keeps winning over anything found later.
+    #[test]
+    fn search_dirs_start_with_the_inherited_path() {
+        let mut unique: Vec<PathBuf> = Vec::new();
+        for dir in std::env::var_os("PATH")
+            .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
+            .unwrap_or_default()
+        {
+            push_dir(&mut unique, dir);
+        }
+        let searched = path_dirs();
+        assert!(searched.len() >= unique.len());
+        assert_eq!(&searched[..unique.len()], unique.as_slice());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_shell_probe_reads_path_from_profile_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("pix-shell-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell = dir.join("fake-shell");
+        // Stands in for a profile that extends PATH (nvm/Homebrew/asdf/...).
+        std::fs::write(&shell, "#!/bin/sh\nprintf %s '/opt/npm/bin:/usr/bin'\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            read_login_shell_path(&shell.to_string_lossy()).as_deref(),
+            Some("/opt/npm/bin:/usr/bin")
+        );
+
+        // A shell that fails or prints nothing usable yields no extra dirs.
+        let broken = dir.join("broken-shell");
+        std::fs::write(&broken, "#!/bin/sh\nexit 3\n").unwrap();
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(read_login_shell_path(&broken.to_string_lossy()), None);
+        assert_eq!(read_login_shell_path(&dir.join("missing-shell").to_string_lossy()), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shell_banners_do_not_become_search_dirs() {
+        assert_eq!(
+            normalize_shell_path("restored session\n/opt/npm/bin:/usr/bin\n").as_deref(),
+            Some("/opt/npm/bin:/usr/bin")
+        );
+        assert_eq!(normalize_shell_path("\n\n"), None);
+        assert_eq!(normalize_shell_path("command not found"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn npm_layout_with_dist_core_resolves_and_bare_pi_is_reported() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("pix-sdk-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        let package = root.join("lib/node_modules/@earendil-works/pi-coding-agent");
+        std::fs::create_dir_all(package.join("dist/bundle")).unwrap();
+        std::fs::create_dir_all(package.join("dist/core")).unwrap();
+        std::fs::write(package.join("dist/config.js"), "").unwrap();
+        std::fs::write(package.join("dist/core/settings-manager.js"), "").unwrap();
+        std::fs::write(package.join("dist/bundle/cli.js"), "").unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        // npm global layout: bin/pi is a symlink to the package entry point
+        std::fs::write(bin.join("node"), "").unwrap();
+        symlink(package.join("dist/bundle/cli.js"), bin.join("pi")).unwrap();
+
+        let (node, dist) = sdk_from_candidates(&[bin.join("pi")]).expect("npm layout has dist/core");
+        assert_eq!(dist, package.join("dist"));
+        assert_eq!(node, bin.join("node").to_string_lossy());
+
+        // An installed SDK without dist/core must not silently degrade.
+        std::fs::remove_file(package.join("dist/core/settings-manager.js")).unwrap();
+        let error = sdk_from_candidates(&[bin.join("pi")]).unwrap_err();
+        assert!(error.contains("piSdkUnavailable"), "{error}");
+
+        // Nothing installed at all is a locate failure, not an SDK failure.
+        let error = sdk_from_candidates(&[bin.join("missing")]).unwrap_err();
+        assert!(error.contains("piNotFound"), "{error}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 /// Resolve the installed SDK next to the selected CLI; never install a second Pi.
 pub fn sdk_launcher(custom: Option<&str>) -> Result<(String, PathBuf), String> {
-    let candidates: Vec<PathBuf> = if let Some(path) =
-        custom.filter(|s| !s.trim().is_empty() && Path::new(s.trim()).is_file())
-    {
-        vec![PathBuf::from(path.trim())]
-    } else {
-        scan_dirs()
-            .into_iter()
+    let candidates: Vec<PathBuf> = match custom.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(path) if Path::new(path).is_file() => vec![PathBuf::from(path)],
+        _ => path_dirs()
+            .iter()
             .flat_map(|dir| candidate_names().iter().map(move |name| dir.join(name)))
-            .collect()
+            .collect(),
     };
-    for path in candidates {
-        if !path.is_file() {
-            continue;
-        }
-        let launcher = build_launcher(&path.to_string_lossy());
-        let (node, script) = match launcher {
-            Some(Launcher::Node { node, script }) => (node, PathBuf::from(script)),
-            _ => {
-                let real = dunce::canonicalize(&path).map_err(|e| e.to_string())?;
-                if real.extension().and_then(|v| v.to_str()) != Some("js") {
-                    return Err(pix_error(
-                        "piSdkMissing",
-                        "所选 Pi 未提供 Node.js SDK，请选择 npm 版 Pi。",
-                    ));
-                }
-                ("node".into(), real)
-            }
-        };
-        for parent in script.ancestors().skip(1).take(4) {
-            if parent.join("core/settings-manager.js").is_file()
-                && parent.join("config.js").is_file()
-            {
-                return Ok((node, parent.to_path_buf()));
-            }
-        }
-        break; // Never use a different Pi installation than the selected launcher.
+    let result = sdk_from_candidates(&candidates);
+    match &result {
+        Ok((node, dist)) => log_sdk_once(&format!(
+            "sdk ready node={node} dist={}",
+            dist.display()
+        )),
+        Err(error) => log_sdk_once(&format!(
+            "sdk unavailable code={} searched={}",
+            crate::errors::error_code(error),
+            candidates.len()
+        )),
     }
+    result
+}
+
+fn sdk_from_candidates(candidates: &[PathBuf]) -> Result<(String, PathBuf), String> {
+    let Some(pi) = candidates.iter().find(|path| path.is_file()) else {
+        return Err(pix_error(
+            "piNotFound",
+            "未找到 pi，请先安装 npm 版 Pi 或在设置中配置 pi 路径",
+        ));
+    };
+    let launcher = build_launcher(&pi.to_string_lossy());
+    let (node, script) = match launcher {
+        Some(Launcher::Node { node, script }) => {
+            let node = if Path::new(&node).is_absolute() { node } else { resolve_node(pi) };
+            (node, PathBuf::from(script))
+        }
+        _ => {
+            let real = dunce::canonicalize(pi).map_err(|e| e.to_string())?;
+            if real.extension().and_then(|v| v.to_str()) != Some("js") {
+                return Err(pix_error(
+                    "piSdkMissing",
+                    "所选 Pi 未提供 Node.js SDK，请选择 npm 版 Pi。",
+                ));
+            }
+            (resolve_node(pi), real)
+        }
+    };
+    for parent in script.ancestors().skip(1).take(4) {
+        if parent.join("core/settings-manager.js").is_file() && parent.join("config.js").is_file()
+        {
+            return Ok((node, parent.to_path_buf()));
+        }
+    }
+    // Never use a different Pi installation than the selected launcher.
     Err(pix_error("piSdkUnavailable", "当前 Pi 安装未提供可用 SDK。请使用带 dist/core 的 npm 版 Pi；PiX 不会另建数据或绕过信任检查。"))
+}
+
+/// `node` next to the selected `pi` (nvm/volta keep both in one bin dir), else
+/// the first `node` on the same search path `pi` was found on. Never a bare
+/// name when a real binary is available: a desktop-launched app has no `node`
+/// on its inherited PATH.
+fn resolve_node(pi: &Path) -> String {
+    let mut dirs: Vec<PathBuf> = pi.parent().into_iter().map(Path::to_path_buf).collect();
+    dirs.extend(path_dirs().iter().cloned());
+    for dir in dirs {
+        for name in ["node", "node.exe"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return candidate.to_string_lossy().to_string();
+            }
+        }
+    }
+    "node".into()
 }

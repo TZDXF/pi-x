@@ -98,6 +98,21 @@ pnpm run bench:rust -- --target-dir ../bench-out --skip-cold   # 只读复用已
 - 如需继续使用本机 Edge，设置 `PI_BROWSER_CHANNEL=msedge`；默认使用 Playwright Chromium。
 - 报告与失败轨迹位于 `temp/playwright/`，两者均已忽略提交。
 
+## pi 定位与桌面启动的 PATH 差异
+
+PiX 不捆绑 Pi，只使用用户已有的 npm 版 Pi（要求包含 `dist/core`，不另建数据目录、不绕过信任校验）。
+
+`pi_locate.rs` 的搜索顺序是：进程继承的 `PATH` → 登录 shell 的 `PATH`（`$SHELL -l -c`，2s 超时）→ 常见安装目录（`/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.npm-global/bin`、`~/.volta/bin`、`~/.asdf/shims`、nvm/fnm 的版本 bin 等）。原因：从 Finder/Dock 或安装包启动的应用只继承 `/usr/bin:/bin:/usr/sbin:/sbin`，而 `pnpm run dev:desktop` 继承当前 shell 的完整 `PATH`；此外 `dirs::executable_dir()` 在 macOS 返回 `None`，`/usr/local/bin` 与 `/opt/homebrew/bin` 不会被自动覆盖。
+
+定位成功后，`pi` 与 `node` 都以绝对路径或合并后的 `PATH` 启动，因此 npm 版 `pi` 的 `#!/usr/bin/env node` shebang 在最小 `PATH` 下也能解析。首次解析与 SDK 定位的结果各记一行诊断日志（`~/.pix/logs/YYYY-MM-DD.log`，`[pi]` 前缀）：
+
+```
+[pi] detected path=/…/bin/pi source=path version=1.8.0 searched=24
+[pi] sdk ready node=/…/bin/node dist=/…/@earendil-works/pi-coding-agent/dist
+```
+
+排查「安装版报未提供可用 SDK、开发版正常」时先看这两行：只有 `searched=` 里没有 npm 全局 bin、或 `sdk unavailable code=piNotFound`，才是真没找到 Pi；`code=piSdkUnavailable` 表示找到的 Pi 不含 `dist/core`。
+
 ## 平台支持
 
 PiX 主要在 Windows 上开发与验证；macOS 和 Linux 理论可用，尚未系统测试。macOS 上的检查范围与本地等效命令见 [macos-testing.md](macos-testing.md)，分发与签名流程见 [macos-distribution.md](macos-distribution.md)。
