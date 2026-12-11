@@ -671,10 +671,18 @@ mod tests {
         }
     }
 
+    /// 夹具根目录取真实路径：默认 macOS `TMPDIR`（`/var/folders/...`，位于 `/var`
+    /// 软链之下）不是真实路径，而被测代码按 `dunce::canonicalize` 归一后比较，
+    /// 夹具先把根目录归一，断言才能只反映行为差异。
+    fn temp_root() -> PathBuf {
+        let raw = std::env::temp_dir().join(format!("pix-rewind-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&raw).unwrap();
+        dunce::canonicalize(&raw).unwrap()
+    }
+
     #[test]
     fn created_then_deleted_is_external_modified() {
-        let dir = std::env::temp_dir().join(format!("pix-rewind-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_root();
         let plan = build_plan(&dir, &[artifact("write", "new.txt", None, Some("hello\n"))]);
         assert!(!plan.preview.can_apply);
         assert_eq!(
@@ -686,8 +694,7 @@ mod tests {
 
     #[test]
     fn matching_overwrite_restores_before_content() {
-        let dir = std::env::temp_dir().join(format!("pix-rewind-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_root();
         let path = dir.join("file.txt");
         std::fs::write(&path, "after\n").unwrap();
         let plan = build_plan(
@@ -708,8 +715,7 @@ mod tests {
     #[test]
     fn write_text_atomic_overwrites_existing_file_in_place() {
         // 覆盖写不得先删目标文件：rename 直接替换，原内容全程可见。
-        let dir = std::env::temp_dir().join(format!("pix-rewind-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_root();
         let path = dir.join("file.txt");
         std::fs::write(&path, "original\n").unwrap();
         write_text_atomic(&path, "replaced\n").unwrap();
@@ -726,8 +732,7 @@ mod tests {
 
     #[test]
     fn shell_changes_are_ignored_and_aggregate_operation_counts() {
-        let dir = std::env::temp_dir().join(format!("pix-rewind-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_root();
         let path = dir.join("file.txt");
         std::fs::write(&path, "after\n").unwrap();
         let first = artifact("write", "file.txt", Some("before\n"), Some("middle\n"));

@@ -49,14 +49,18 @@ pnpm run test:web:all   # 全量 Vitest（同样建议先归一 TMPDIR）
 
 `pnpm test` 是 `cargo test --manifest-path src-tauri/Cargo.toml` 的 UTF-8 包装入口（Windows 代码页处理，Mac 上等价于直接跑 cargo），两条都可以用。
 
-## 已知 macOS 差异：`TMPDIR` 必须是真实路径
+## 已知 macOS 差异：前端用例的 `TMPDIR` 必须是真实路径
 
-Darwin 上 `/tmp`、`/var`、`/etc` 都是指向 `/private/...` 的符号链接，**`/var/folders/...` 同样在 `/var` 软链之下**。GitHub 的 macOS runner 默认 `TMPDIR=/var/folders/...`，因此它不是真实路径；本仓库的 macOS job 在加入归一之前正是因此失败。若 `TMPDIR` 保持这种软链路径，会有一批按 `realpath` 比较路径的用例失败：
+Darwin 上 `/tmp`、`/var`、`/etc` 都是指向 `/private/...` 的符号链接，**`/var/folders/...` 同样在 `/var` 软链之下**。GitHub 的 macOS runner 默认 `TMPDIR=/var/folders/...`，因此它不是真实路径。
 
-- Rust：`commands::workspace::workspace_tests::workspace_context_lists_validated_roots`、`session_file_rewind::tests::*`、`sessions::edit::session_path_tests::normalizes_reported_session_path_before_pi_persists_it`、`workspace_git::tests::creates_worktree_in_configured_directory`（实测 6 个）。
-- 前端：`tests/bench-rust.test.ts`、`tests/session-snapshot.test.ts`、`tests/ssh-remote-trust-helper.test.ts` 中按 realpath 比路径的用例。
+Rust 单测曾有一批这样失败的用例（`commands::workspace::workspace_tests::workspace_context_lists_validated_roots`、`session_file_rewind::tests::*`、`sessions::edit::session_path_tests::normalizes_reported_session_path_before_pi_persists_it`、`workspace_git::tests::creates_worktree_in_configured_directory`，实测 6 个）。TZD-241 起，这些夹具先用 `dunce::canonicalize` 归一临时根目录，再用归一后的根构造期望值，因此未归一的 `TMPDIR` 下 `cargo test --lib` 也全绿（实测 592 passed / 0 failed），不再依赖环境变量是否规范化。
 
-失败原因不是代码缺陷，而是测试夹具用 `std::env::temp_dir()` / `os.tmpdir()` 拿到软链路径（如 `/var/folders/...` 或 `/tmp/...`），被测代码按 `dunce::canonicalize` / `realpathSync` 归一到 `/private/...` 后再比较。CI 的 `macos` job 用上面的 `cd ... && pwd -P` 归一 `TMPDIR` 来消除差异，本机跑同一批测试时照做即可。
+前端仍有受软链 `TMPDIR` 影响的用例，实测 2 个文件 5 项（macOS 27.2.1 / Apple Silicon，Node 22.23.5 与 26.13.1 结果一致）：
+
+- `tests/bench-rust.test.ts`（3 项）
+- `tests/ssh-remote-trust-helper.test.ts`（2 项）
+
+它们的夹具用 `os.tmpdir()` / `mkdtemp` 拿到软链路径，被测代码按真实路径归一后再比较；不归一就会失败。`tests/session-snapshot.test.ts` 也用临时目录，但 `src-tauri/resources/session_snapshot.cjs` 在 `realDirectory(requestDir) === sourceDir` 时保留调用方的拼写，实测两侧均通过，不算在内。`tests/project-group-folders.test.ts` 的失败与 `TMPDIR` 无关（归一 `TMPDIR` 后仍失败，`dev` 基线同样），原因见下文「Node 主版本与 `node:vm`」。CI 的 `macos` job 仍保留归一 `TMPDIR` 的步骤作为兜底，本机跑前端单测时照做即可。
 
 判断当前环境是否踩到这条：比较原值与真实路径，两者不一致就是。
 
