@@ -60,6 +60,9 @@ pub fn run() {
     if ssh::transport::answer_askpass() {
         return;
     }
+    // The login-shell PATH probe (see pi_locate) can take up to its timeout;
+    // warm it off the main thread so the first pi resolution never stalls here.
+    std::thread::spawn(pi_locate::prime_login_shell_path);
     tauri::Builder::default()
         // Keep this first so duplicate launches exit before other plugins or services start.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {

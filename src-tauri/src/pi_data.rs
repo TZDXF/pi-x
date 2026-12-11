@@ -22,7 +22,10 @@ pub fn call(request: Value) -> Result<Value, String> {
             "--eval",
             include_str!("../resources/pi_data.mjs"),
         ])
-        .arg(dist);
+        .arg(dist)
+        // The app may have been started by the desktop with a minimal PATH while
+        // the SDK resolved through the login shell's one (TZD-239).
+        .env("PATH", crate::pi_locate::child_path_env());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
