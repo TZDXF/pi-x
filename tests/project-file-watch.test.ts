@@ -2,16 +2,24 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest"
 import { effectScope, nextTick, ref } from "vue"
 
 const mocks = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  readCsvPage: vi.fn(),
   watch: vi.fn(),
   unwatch: vi.fn(),
   interest: vi.fn(),
   listener: vi.fn(),
   off: vi.fn(),
-  isRemote: vi.fn((value: string) => value.startsWith("ssh://")),
   nextId: 0,
 }))
 
+// vitest.config.ts 关闭了 isolate，同一 worker 内所有测试文件共享模块图：这里的 mock 会被
+// 缓存成该模块的唯一实例，供后续用例（含间接导入的源码模块）复用。所以 mock 必须保留真实
+// 导出，否则后续用例会拿到缺 export 的 mock 而随机失败（TZD-243）。
+// 这里不能展开真实 projectFiles：它顶层导入 @/api/transport，而后者读 `location`，node 环境
+// 加载即抛错；因此显式补齐公开导出（新增导出时同步这里）。
 vi.mock("@/api/client/projectFiles", () => ({
+  invokeProjectFile: mocks.invoke,
+  readCsvPage: mocks.readCsvPage,
   watchProjectFiles: mocks.watch,
   unwatchProjectFiles: mocks.unwatch,
   setProjectFilesInterest: mocks.interest,
@@ -20,8 +28,12 @@ vi.mock("@/api/client/projectFiles", () => ({
     return mocks.off
   },
 }))
-vi.mock("@/lib/ssh", () => ({ isRemoteProject: mocks.isRemote }))
-vi.mock("@/lib/uuid", () => ({ createId: (prefix: string) => `${prefix}${++mocks.nextId}` }))
+// @/lib/ssh 走真实实现：本文件的 ssh:// 用例不需要替换 isRemoteProject，而它的部分 mock
+// 曾把 isRemoteUri 挡在后面用例之外（TZD-243）。
+vi.mock("@/lib/uuid", async importOriginal => {
+  const actual = await importOriginal<typeof import("@/lib/uuid")>()
+  return { ...actual, createId: (prefix: string) => `${prefix}${++mocks.nextId}` }
+})
 
 import { useProjectFileWatch } from "@/composables/useProjectFileWatch"
 

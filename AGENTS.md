@@ -36,7 +36,7 @@ TypeScript 启用严格检查；使用 `pnpm run lint` 运行 oxlint 校验（�
 
 ## 测试要求
 
-前端测试使用 Vitest 与 `expect`，文件命名为 `tests/<feature>.test.ts`；不要新增 `node:test` 依赖。修复缺陷时补充回归用例。AI/provider 请求测试通过 `@copilotkit/aimock/vitest` 与 `tests/fixtures/ai/` 做本机确定性模拟，禁止访问真实模型服务。非必要不新增或扩展 E2E 测试，优先通过单元测试覆盖变更；仅在关键用户流程或浏览器交互无法由单元测试充分验证时编写 E2E。E2E 使用 `e2e/*.spec.ts` 与 Playwright，不包含在 `test:web` 中；首次运行先执行 `pnpm run test:e2e:install`。E2E 通过本地 Vite harness 与确定性 mock 验证浏览器行为，禁止访问外部服务。
+前端测试使用 Vitest 与 `expect`，文件命名为 `tests/<feature>.test.ts`；不要新增 `node:test` 依赖。修复缺陷时补充回归用例。AI/provider 请求测试通过 `@copilotkit/aimock/vitest` 与 `tests/fixtures/ai/` 做本机确定性模拟，禁止访问真实模型服务。`vitest.config.ts` 关闭了 `isolate`，同一 worker 内所有测试文件共享模块图：对 `@/lib/ssh` 这类被多个用例间接导入的模块只能以展开真实导出的方式 mock（`importOriginal`），否则会污染后续用例（`tests/vitest-module-mocks.test.ts` 会拦下）。非必要不新增或扩展 E2E 测试，优先通过单元测试覆盖变更；仅在关键用户流程或浏览器交互无法由单元测试充分验证时编写 E2E。E2E 使用 `e2e/*.spec.ts` 与 Playwright，不包含在 `test:web` 中；首次运行先执行 `pnpm run test:e2e:install`。E2E 通过本地 Vite harness 与确定性 mock 验证浏览器行为，禁止访问外部服务。
 
 日常迭代运行 `pnpm run test:web`（默认只跑相对 HEAD 变动及其关联的测试；工作区未提交改动多时会退化为接近全量）。提交前运行 `pnpm run check`、`pnpm run test:web:all`、`pnpm run test:e2e` 和 `pnpm test`。当前未配置覆盖率门槛；重点覆盖协议、状态转换及边界条件。
 
