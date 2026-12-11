@@ -248,7 +248,13 @@ mod tests {
         }
     }
     async fn repo() -> Repo {
-        let root = std::env::temp_dir().join(format!("pix-git-test-{}", uuid::Uuid::new_v4()));
+        // 夹具根目录归一为真实路径：`git rev-parse --show-toplevel` 返回的是真实路径，
+        // 默认 macOS `TMPDIR`（`/var/folders/...`）不是，未归一就会误报。
+        let raw = std::env::temp_dir().join(format!("pix-git-test-{}", uuid::Uuid::new_v4()));
+        let root = {
+            std::fs::create_dir_all(&raw).unwrap();
+            dunce::canonicalize(&raw).unwrap()
+        };
         let path = root.join("repo");
         std::fs::create_dir_all(&path).unwrap();
         let p = path.to_str().unwrap();

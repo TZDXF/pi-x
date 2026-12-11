@@ -76,7 +76,11 @@ mod workspace_tests {
 
     #[test]
     fn workspace_context_lists_validated_roots() {
-        let base = std::env::temp_dir().join(format!("pix-roots-{}", uuid::Uuid::new_v4()));
+        // 默认 macOS `TMPDIR` 在 `/var` 软链之下，不是真实路径；清单里的根会被
+        // `dunce::canonicalize` 归一，夹具先归一以免断言比的是软链前缀。
+        let raw = std::env::temp_dir().join(format!("pix-roots-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&raw).unwrap();
+        let base = dunce::canonicalize(&raw).unwrap();
         let primary = base.join("primary");
         let other = base.join("other");
         std::fs::create_dir_all(&primary).unwrap();

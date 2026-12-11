@@ -436,14 +436,15 @@ mod session_path_tests {
 
     #[test]
     fn normalizes_reported_session_path_before_pi_persists_it() {
-        let dir = std::env::temp_dir().join(format!("pix-title-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
+        // 默认 macOS `TMPDIR`（`/var/folders/...`）不是真实路径；归一后的会话路径
+        // 才与 `dunce::canonicalize` 的结果可比，所以夹具先把根目录归一。
+        let raw = std::env::temp_dir().join(format!("pix-title-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&raw).unwrap();
+        let dir = dunce::canonicalize(&raw).unwrap();
         let missing = dir.join("not-yet-written.jsonl");
         // New session logs do not exist until the first assistant reply; the
         // live process must still match by canonical parent plus file name.
-        let expected = dunce::canonicalize(&dir)
-            .unwrap()
-            .join("not-yet-written.jsonl");
+        let expected = dir.join("not-yet-written.jsonl");
         assert_eq!(normalize_session_file(missing.to_str().unwrap()), expected);
 
         std::fs::write(&missing, "{}").unwrap();
